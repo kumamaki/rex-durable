@@ -128,7 +128,15 @@ if [ "$service" = 1 ]; then
 </dict>
 </plist>
 EOF
-    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    service="gui/$(id -u)/$label"
+    launchctl bootout "$service" 2>/dev/null || true
+    # bootout returns before launchd has torn the old job down, and
+    # bootstrapping over it fails with "5: Input/output error".
+    for _ in $(seq 50); do
+      launchctl print "$service" >/dev/null 2>&1 || break
+      sleep 0.2
+    done
+    launchctl print "$service" >/dev/null 2>&1 && fail "$label is still loaded 10 seconds after stopping it"
     launchctl bootstrap "gui/$(id -u)" "$plist"
     say "Started the login service $label (log: $log)"
   elif command -v systemctl >/dev/null 2>&1; then

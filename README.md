@@ -9,10 +9,12 @@ Rex saves your sessions, tabs, and splits when its server stops, and restores th
 | [fx](https://fx.sh) chat | Reopens on its conversation: `fx --resume <id>` |
 | Claude Code chat | Reopens on its conversation: `claude --resume <id>` |
 | Codex chat | Reopens on its conversation: `codex resume <id>` |
+| Devin chat | Reopens on its session: `devin -r <name>` |
+| Droid chat | Reopens on its conversation: `droid --resume <id>` |
 | Any other program | Typed at the prompt, not run. Press Enter if you want it. |
 | Plain shell | Left alone |
 
-Chats keep their options, such as `--model`, and come back in the same tab, split, and folder.
+Chats keep their options, such as `--model`, and come back in the same tab, split, and folder. A chat launched through a wrapper — `with-op command claude …`, where the tab's shell only runs `command claude` and the chat is its child — is found the same way.
 
 ## Install
 
@@ -47,11 +49,17 @@ rex do "$S" mode=save                      # save now
 rex do "$S" mode=reopen dry_run=true       # show what a reopen would type
 rex do "$S" mode=reopen                    # reopen programs in their tabs
 rex do "$S" mode=checkpoint name=before-update
+rex do "$S" mode=checkpoint name=work session=work   # one session only
+rex do "$S" mode=checkpoints               # the pinned checkpoints
 rex do "$S" mode=reopen from=before-update # reopen from a pinned checkpoint
+rex do "$S" mode=restore from=before-update             # bring the saved sessions back
+rex do "$S" mode=restore from=before-update session=work on_conflict=merge
 rex do "$S" mode=rebuild from=before-update yes=true  # recreate saved sessions
 ```
 
-The command palette has the same actions: search for "durable".
+`session=` works on checkpoint and restore, and takes a session's label or ID. `mode=restore` brings back the sessions a checkpoint saved. When a saved session's name is already in use it stops and asks for `on_conflict`: `replace` closes the live session — only when every tab in it is an idle shell — and restores the saved one, `alongside` restores it under a new name, and `merge` adds the saved tabs the live session doesn't have.
+
+The command palette has the same actions: search for "durable". Alongside "Reopen Programs in Their Tabs" and "Save Open Programs Now" there are "Save Arrangement…" and "Restore Arrangement…", which ask which sessions to pin and what to call them.
 
 Add `programs=false` to any mode to reopen chats only, and never type other programs' commands.
 
@@ -64,6 +72,8 @@ Add `programs=false` to any mode to reopen chats only, and never type other prog
   - **fx** holds a lock file for its session (`~/.fx/sessions/v2/<id>/lock`).
   - **Codex** keeps its rollout file open (`~/.codex/sessions/…/rollout-…-<id>.jsonl`), or the ID is on its command line (`codex resume <id>`).
   - **Claude Code** names the session on its command line (`--resume <id>`). Otherwise rex-durable uses the newest session file for that folder written since the chat started. If two such chats share a folder, it can't tell them apart, so they come back typed, not run.
+  - **Devin** keeps a lock for its session (`~/.local/share/devin/cli/session_locks/<name>.lock`), held by the chat's `devin acp` child rather than the process in front.
+  - **Droid** writes a session file for each chat (`~/.factory/sessions/<folder>/<id>.jsonl`) and keeps nothing open, so rex-durable matches it to the tab's folder. `droid daemon` and `droid exec` are not chats.
 
   Saves go to `~/Library/Application Support/rex-durable/` on macOS, or `~/.local/state/rex-durable/` on Linux. It keeps the last save of each of the latest 10 servers.
 - **Restoring.** When the watcher connects to a server instance it hasn't seen, it takes the last save from the previous server. Rex restores its own sessions with the same block IDs, so each program goes back into exactly the tab it came from, by block ID first and then by session name and position. If the server starts empty, for example after `rex server stop --discard`, rex-durable creates the saved sessions itself.
@@ -101,7 +111,7 @@ test/e2e.sh --unit     # unit tests only
 lua5.1 test/platform.lua   # process and file helpers on Linux, without Rex
 ```
 
-The end-to-end test needs Rex and a C compiler. It runs its own Rex server on its own socket, with fake fx, Claude Code, and Codex chats in a throwaway home folder. It never connects to your Rex server and never touches your real chats.
+The end-to-end test needs Rex and a C compiler. It runs its own Rex server on its own socket, with fake fx, Claude Code, Codex, Devin, and Droid chats in a throwaway home folder. It never connects to your Rex server and never touches your real chats.
 
 rex-durable is not made by or affiliated with Superlogical.
 

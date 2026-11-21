@@ -38,22 +38,60 @@ local files = M.parse_lsof("p101\nfcwd\nn/tmp\np202\nn/a b/c.jsonl\n")
 check("lsof files", files, { [101] = { "/tmp" }, [202] = { "/a b/c.jsonl" } })
 
 -- Which conversation a chat is on
-check("fx v2 lock", { M.fx_session({ "/x", HOME .. "/.fx/sessions/v2/Xy7_q-Z/lock" }) }, { "Xy7_q-Z", "v2" })
-check("fx v1 lock", { M.fx_session({ HOME .. "/.fx/sessions/AbC123/session.lock" }) }, { "AbC123", "v1" })
-check("fx other profile", M.fx_session({ "/tmp/aig-fx-home/.fx/sessions/v2/X/lock" }), nil)
+local function agent(app)
+  for _, a in ipairs(M.AGENTS) do if a.app == app then return a end end
+  error("no agent " .. app)
+end
+local function session_of(app, files)
+  local a = agent(app)
+  if not a.session_from_files then return nil end
+  return (a.session_from_files(files, HOME))
+end
+check("fx v2 lock", session_of("fx", { "/x", HOME .. "/.fx/sessions/v2/Xy7_q-Z/lock" }), "Xy7_q-Z")
+check("fx v1 lock", session_of("fx", { HOME .. "/.fx/sessions/AbC123/session.lock" }), "AbC123")
+check("fx other profile", session_of("fx", { "/tmp/aig-fx-home/.fx/sessions/v2/X/lock" }), nil)
+check("fx v2 store",
+  (select(3, agent("fx").session_from_files({ HOME .. "/.fx/sessions/v2/Xy7_q-Z/lock" }, HOME))), "v2")
 local rollout = HOME .. "/.codex/sessions/2026/11/13/rollout-2026-11-13T10-00-00-aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb.jsonl"
-check("codex rollout", (M.codex_session({ rollout })), "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb")
+check("codex rollout", session_of("codex", { rollout }), "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb")
 check("claude slug", M.claude_slug("/Users/me/my.proj"), "-Users-me-my-proj")
+check("droid slug", M.droid_slug("/Users/me/my.proj"), "-Users-me-my.proj")
 local claude_file = HOME .. "/.claude/projects/-Users-me/cccccccc-4444-4555-8666-dddddddddddd.jsonl"
-check("claude file", (M.claude_session({ claude_file })), "cccccccc-4444-4555-8666-dddddddddddd")
+check("claude file", session_of("claude", { claude_file }), "cccccccc-4444-4555-8666-dddddddddddd")
 local uuid = "cccccccc-4444-4555-8666-dddddddddddd"
-check("claude --resume", M.argv_session("claude", { "claude", "--resume", uuid }), uuid)
-check("claude --resume=", M.argv_session("claude", { "claude", "--resume=" .. uuid }), uuid)
-check("codex resume", M.argv_session("codex", { "codex", "resume", uuid }), uuid)
-check("codex --last", M.argv_session("codex", { "codex", "resume", "--last" }), nil)
-check("claude via node", M.is_app("claude", "node", { "node", "/usr/local/bin/claude" }), true)
-check("codex binary", M.is_app("codex", "codex", { "/opt/homebrew/bin/codex" }), true)
-check("not claude", M.is_app("claude", "node", { "node", "server.js" }), false)
+check("claude --resume", agent("claude").session_from_argv({ "claude", "--resume", uuid }), uuid)
+check("claude --resume=", agent("claude").session_from_argv({ "claude", "--resume=" .. uuid }), uuid)
+check("codex resume", agent("codex").session_from_argv({ "codex", "resume", uuid }), uuid)
+check("codex --last", agent("codex").session_from_argv({ "codex", "resume", "--last" }), nil)
+check("claude via node", agent("claude").matches("node", { "node", "/usr/local/bin/claude" }), true)
+check("codex binary", agent("codex").matches("codex", { "/opt/homebrew/bin/codex" }), true)
+check("not claude", agent("claude").matches("node", { "node", "server.js" }), false)
+local devin_lock = HOME .. "/.local/share/devin/cli/session_locks/aquamarine-potassium.lock"
+check("devin lock", session_of("devin", { devin_lock }), "aquamarine-potassium")
+check("devin other profile", session_of("devin", { "/tmp/other/.local/share/devin/cli/session_locks/x.lock" }), nil)
+check("devin cli-next ignored",
+  session_of("devin", { HOME .. "/.local/share/devin/cli-next/session_locks/x.lock" }), nil)
+check("devin -r", agent("devin").session_from_argv({ "devin", "-r", "aquamarine-potassium" }),
+  "aquamarine-potassium")
+check("devin --resume", agent("devin").session_from_argv({ "devin", "--resume", "sess-9" }), "sess-9")
+check("droid --resume", agent("droid").session_from_argv({ "droid", "--resume", uuid }), uuid)
+check("droid -r", agent("droid").session_from_argv({ "droid", "-r", uuid }), uuid)
+check("droid resume", agent("droid").session_from_argv({ "droid", "resume", uuid }), uuid)
+check("droid resume picker", agent("droid").session_from_argv({ "droid", "resume" }), nil)
+check("droid chat", agent("droid").matches("droid", { "droid", "--auto", "high" }), true)
+check("droid resume subcommand", agent("droid").matches("droid", { "droid", "resume" }), true)
+check("droid daemon not a chat",
+  agent("droid").matches("droid", { "droid", "daemon", "--remote-access" }), false)
+check("droid exec not a chat", agent("droid").matches("droid", { "droid", "exec", "run" }), false)
+
+-- The newest-file fallback's id, one sample path per agent that has one.
+for _, t in ipairs({
+  { "claude", claude_file, "cccccccc-4444-4555-8666-dddddddddddd" },
+  { "codex", rollout, "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb" },
+  { "droid", HOME .. "/.factory/sessions/-w/" .. uuid .. ".jsonl", uuid },
+}) do
+  check("id_from_file " .. t[1], agent(t[1]).id_from_file(t[2]), t[3])
+end
 
 -- Commands that reopen a chat
 local function cmd(pane, accepts) return M.join(M.resume_argv(pane, accepts or new_fx)) end
@@ -78,6 +116,18 @@ check("claude keeps permission mode",
 check("codex resume with model",
   cmd({ app = "codex", id = uuid, argv = { "codex", "-m", "gpt-5", "--full-auto" } }),
   "codex resume -m gpt-5 " .. uuid)
+check("claude typed by name",
+  cmd({ app = "claude", id = uuid,
+        argv = { "/opt/homebrew/bin/claude", "--resume", uuid, "--model", "sonnet" } }),
+  "claude --model sonnet --resume " .. uuid)
+check("devin resume keeps options, drops model",
+  cmd({ app = "devin", id = "aquamarine-potassium",
+        argv = { "devin", "--model", "claude-opus-4.6", "--sandbox",
+                 "--permission-mode", "dangerous", "--config", "/tmp/d.json" } }),
+  "devin -r aquamarine-potassium --sandbox --permission-mode dangerous --config /tmp/d.json")
+check("droid resume",
+  cmd({ app = "droid", id = uuid, argv = { "droid", "--auto", "high", "--resume", "OLD" } }),
+  "droid --auto high --resume " .. uuid)
 check("quote spaces", M.join({ "cd", "/a b/it's" }), "cd '/a b/it'\\''s'")
 
 -- What a tab runs (process IDs above any real pid_max, so /proc never answers)
@@ -103,6 +153,32 @@ pane = M.describe({ foreground = { pid = 90000007, name = "bash", cwd = "/w" },
                   { ps = { [90000006] = { age = 1, args = "claude --resume " .. uuid }, [90000007] = { age = 1, args = "bash -c ls" } },
                     files = {}, now = 0 })
 check("describe claude running a tool", { pane.kind, pane.app, pane.id }, { "chat", "claude", uuid })
+pane = M.describe({
+  foreground = { pid = 90000010, name = "bash", cwd = "/w" },
+  ancestors = { { pid = 90000002, name = "zsh", cwd = "/w" } } },
+  { ps = { [90000010] = { age = 1, args = "/bin/sh /usr/bin/command claude --resume " .. uuid },
+          [90000011] = { age = 1, args = "claude --resume " .. uuid .. " --model sonnet" } },
+    files = {}, children = { [90000010] = { 90000011 } }, now = 0 })
+check("wrapped claude found below the foreground",
+  { pane.kind, pane.app, pane.id }, { "chat", "claude", uuid })
+pane = M.describe({
+  foreground = { pid = 90000030, name = "devin", cwd = "/w" },
+  ancestors = { { pid = 90000002, name = "zsh", cwd = "/w" } } },
+  { ps = { [90000030] = { age = 1, args = "devin" },
+          [90000031] = { age = 1, args = "devin acp --process-model=in-process" } },
+    files = { [90000031] = { HOME .. "/.local/share/devin/cli/session_locks/moon-unit.lock" } },
+    children = { [90000030] = { 90000031 } }, now = 0 })
+check("devin session from the child's lock",
+  { pane.kind, pane.app, pane.id }, { "chat", "devin", "moon-unit" })
+pane = M.describe({ foreground = { pid = 90000020, name = "bash", cwd = "/w" },
+                    ancestors = { { pid = 90000002, name = "zsh", cwd = "/w" } } },
+                  { ps = { [90000020] = { age = 1, args = "/bin/sh /usr/bin/command vim" } },
+                    files = {}, now = 0 })
+check("command launcher unwrapped", { pane.kind, pane.argv }, { "program", { "vim" } })
+pane = M.describe({ foreground = { pid = 90000021, name = "command", cwd = "/w" },
+                    ancestors = { { pid = 90000002, name = "zsh", cwd = "/w" } } },
+                  { ps = { [90000021] = { age = 1, args = "command sleep 5" } }, files = {}, now = 0 })
+check("bare command launcher unwrapped", { pane.kind, pane.argv }, { "program", { "sleep", "5" } })
 
 -- Blank sessions
 local function shell_session(cwd)
@@ -175,6 +251,16 @@ writes, notes = plan({})
 check("a program still running in its tab is left alone quietly",
   { writes[1], notes }, { "b4=fx --resume C\n", { "work tab 2: the tab is busy, left alone" } })
 rex.exec = real_exec
+
+-- The palette's conflict picker (rex_durable.lua's prompts need a client;
+-- this doesn't)
+local P = dofile(here .. "/rex_durable.lua")
+local entry = { sessions = { { label = "work", session_id = "s1" },
+                           { label = "play", session_id = "s2" } } }
+local live_list = { { label = "work", session_id = "x9" }, { session_id = "x8" } }
+check("conflicting labels, all", P.conflicting_labels(entry, "all", live_list), { "work" })
+check("conflicting labels, scoped hit", P.conflicting_labels(entry, "s1", live_list), { "work" })
+check("conflicting labels, scoped miss", P.conflicting_labels(entry, "s2", live_list), {})
 
 print(string.format("%d passed, %d failed", passed, failed))
 if failed > 0 then rex.stop(1) end

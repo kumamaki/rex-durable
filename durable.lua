@@ -7,7 +7,8 @@ them back when it starts again. The programs that were running in them don't
 come back: every tab returns as an empty shell. rex-durable remembers what was
 running in each tab and puts it back after a restart:
 
-  * fx, Claude Code, and Codex chats reopen on their own conversation.
+  * fx, Claude Code, Codex, Devin, and Droid chats reopen on their own
+    conversation.
   * Any other program is typed at the prompt but not run. You press Enter.
   * Plain shells are left alone.
 
@@ -17,7 +18,12 @@ Run it as a service with install.sh, or by hand:
   rex do durable.lua mode=status                  what is saved
   rex do durable.lua mode=save                    save now
   rex do durable.lua mode=reopen [dry_run=true]   reopen programs in their tabs
-  rex do durable.lua mode=checkpoint [name=NAME]  pin a copy of the latest save
+  rex do durable.lua mode=checkpoint [name=NAME] [session=SESSION]
+                                                 pin a copy of the latest save
+  rex do durable.lua mode=checkpoints [json=true] list pinned checkpoints
+  rex do durable.lua mode=restore [from=NAME] [session=SESSION]
+                    [on_conflict=replace|alongside|merge]
+                                                 restore a pinned checkpoint
   rex do durable.lua mode=rebuild [from=NAME]     rebuild saved sessions
   rex do durable.lua mode=version
 
@@ -40,31 +46,6 @@ local SETTLE_WAIT = 3         -- seconds between those tries
 local SHELLS = {
   bash = true, csh = true, dash = true, elvish = true, fish = true, ksh = true,
   nu = true, sh = true, tcsh = true, xonsh = true, zsh = true,
-}
-
--- Options each chat program keeps when it reopens. Anything else on the
--- original command line, such as an internal relaunch flag, is dropped.
-M.CHATS = {
-  fx = {
-    values = { ["--model"] = true, ["--effort"] = true, ["--provider"] = true,
-               ["--add-dir"] = true, ["--context-limit"] = true },
-    switches = { ["--fast"] = true, ["--no-fast"] = true, ["--ultrafast"] = true,
-                 ["--no-ultrafast"] = true, ["--no-additional-dirs"] = true,
-                 ["--sessions-v2"] = true },
-  },
-  claude = {
-    values = { ["--model"] = true, ["--permission-mode"] = true, ["--add-dir"] = true,
-               ["--settings"] = true, ["--agent"] = true },
-    switches = { ["--dangerously-skip-permissions"] = true },
-  },
-  codex = {
-    values = { ["-m"] = true, ["--model"] = true, ["-p"] = true, ["--profile"] = true,
-               ["-s"] = true, ["--sandbox"] = true, ["-a"] = true,
-               ["--ask-for-approval"] = true, ["--add-dir"] = true, ["-c"] = true,
-               ["--config"] = true },
-    switches = { ["--dangerously-bypass-approvals-and-sandbox"] = true,
-                 ["--search"] = true, ["--oss"] = true },
-  },
 }
 
 local UUID = "%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x"
@@ -185,6 +166,12 @@ local function notify(message)
   end
 end
 
+-- Print a result; actions from the command palette also show it as a notification.
+local function tell(message)
+  print(message)
+  if args.palette == true then notify(message) end
+end
+
 ---------------------------------------------------------------------------
 -- Processes: what is running in a tab, its command line, and its open files
 
@@ -237,6 +224,41 @@ local function open_files(pids)
     'l=$(readlink "$f" 2>/dev/null) && printf "p%s\\nn%s\\n" "$p" "$l"; done; done', "sh" }
   for _, pid in ipairs(pids) do argv[#argv + 1] = tostring(pid) end
   return M.parse_lsof(stdout_of(argv))
+end
+
+local SCAN_DEPTH = 3  -- how far below a tab's foreground process to look for chats
+
+-- Every process's children, from one ps for the whole system: parent pid to
+-- the pids it started.
+local function children_map()
+  local children = {}
+  for line in stdout_of({ "ps", "-axo", "pid=,ppid=" }):gmatch("[^\n]+") do
+    local pid, ppid = line:match("^%s*(%d+)%s+(%d+)%s*$")
+    if pid then
+      children[tonumber(ppid)] = children[tonumber(ppid)] or {}
+      table.insert(children[tonumber(ppid)], tonumber(pid))
+    end
+  end
+  return children
+end
+
+-- A process's descendants, breadth-first so the nearest come first.
+local function descendants_of(pid, children, depth)
+  local out, seen, frontier = {}, { [pid] = true }, { pid }
+  for _ = 1, depth do
+    local next_frontier = {}
+    for _, parent in ipairs(frontier) do
+      for _, child in ipairs(children[parent] or {}) do
+        if not seen[child] then
+          seen[child] = true
+          out[#out + 1] = child
+          next_frontier[#next_frontier + 1] = child
+        end
+      end
+    end
+    frontier = next_frontier
+  end
+  return out
 end
 
 -- Which of these paths some process has open right now.
@@ -316,72 +338,54 @@ function M.chain_of(proc)
   return out
 end
 
+local function shell_name(word)
+  return basename(tostring(word or ""):gsub("^%-", ""))
+end
+
 local function is_shell(p)
-  return SHELLS[basename((p.name or ""):gsub("^%-", ""))] == true
+  return SHELLS[shell_name(p.name)] == true
 end
 
 ---------------------------------------------------------------------------
--- Chats: which conversation a running fx, Claude Code, or Codex is on
+-- Chats: which conversation a running agent is on
 
 local function under(path, dir)
   return path:sub(1, #dir) == dir and path:sub(#dir + 1) or nil
 end
 
--- fx holds ~/.fx/sessions/v2/<id>/lock (older: ~/.fx/sessions/<id>/session.lock).
-function M.fx_session(files, home)
-  for _, f in ipairs(list(files)) do
-    local rest = under(f, (home or HOME) .. "/.fx/sessions/")
-    if rest then
-      local id = rest:match("^v2/([%w_%-]+)/lock$")
-      if id then return id, "v2" end
-      id = rest:match("^([%w_%-]+)/session%.lock$")
-      if id then return id, "v1" end
-    end
-  end
-end
-
--- Codex writes ~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl.
-function M.codex_session(files, home)
-  for _, f in ipairs(list(files)) do
-    if under(f, (home or HOME) .. "/.codex/sessions/") then
-      local id = f:match("rollout%-.*%-(" .. UUID .. ")%.jsonl$")
-      if id then return id, f end
-    end
-  end
+local function codex_cwd(path)
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local first = f:read("*l")
+  f:close()
+  local meta = first and rex.json.decode(first)
+  local payload = type(meta) == "table" and (meta.payload or meta) or {}
+  return payload.cwd
 end
 
 -- Claude Code writes ~/.claude/projects/<folder with non-alphanumerics as ->/<id>.jsonl.
 function M.claude_slug(cwd) return (tostring(cwd or ""):gsub("[^%w]", "-")) end
 
-function M.claude_session(files, home)
-  for _, f in ipairs(list(files)) do
-    if under(f, (home or HOME) .. "/.claude/projects/") then
-      local id = f:match("/(" .. UUID .. ")%.jsonl$")
-      if id then return id, f end
-    end
-  end
+-- The folder's physical path, the way realpathSync resolves it; nil when the
+-- folder isn't there.
+local function physical_dir(dir)
+  if not dir or dir == "" then return nil end
+  local r = run({ "realpath", dir })
+  if r and r.ok then return ((r.stdout or ""):gsub("%s+$", "")) end
 end
 
--- A session ID given on the command line: `codex resume <id>`,
--- `claude --resume <id>` or `claude --session-id <id>`.
-function M.argv_session(app, argv)
-  argv = list(argv)
-  for i = 1, #argv - 1 do
-    local a, b = argv[i], argv[i + 1]
-    local wanted = (app == "codex" and a == "resume")
-      or (app == "claude" and (a == "--resume" or a == "-r" or a == "--session-id"))
-    if wanted and b:match("^" .. UUID .. "$") then return b end
-  end
-  for _, a in ipairs(argv) do
-    local id = app == "claude" and (a:match("^%-%-resume=(" .. UUID .. ")$")
-      or a:match("^%-%-session%-id=(" .. UUID .. ")$"))
-    if id then return id end
-  end
+-- Droid names a session folder after the working directory's real path with
+-- its separators turned to "-"; dots, spaces, and underscores stay as they
+-- are, unlike Claude Code's folder names.
+function M.droid_slug(cwd)
+  local dir = physical_dir(cwd) or cwd or ""
+  dir = dir:gsub("/+$", ""):gsub("^/+", ""):gsub("/+", "-")
+  return "-" .. dir
 end
 
 -- Whether a process is the given app, including Node launchers such as
 -- `node /usr/local/bin/claude`.
-function M.is_app(app, name, argv)
+local function is_app(app, name, argv)
   argv = list(argv)
   if basename(name) == app or basename(argv[1]) == app then return true end
   if basename(argv[1]):match("^node") then
@@ -396,20 +400,294 @@ function M.is_app(app, name, argv)
   return false
 end
 
-local function chat_in(p, info)
-  local files = info.files[p.pid]
-  local argv = argv_of(p.pid, info.ps[p.pid])
-  local name = p.name or argv[1]
-  local id, store = M.fx_session(files)
-  if id then return { kind = "chat", app = "fx", id = id, store = store, argv = argv } end
-  for _, app in ipairs({ "claude", "codex" }) do
-    if M.is_app(app, name, argv) then
-      local found, file
-      if app == "claude" then found, file = M.claude_session(files) else found, file = M.codex_session(files) end
-      return { kind = "chat", app = app, id = found or M.argv_session(app, argv),
-               session_file = file, argv = argv, pid = p.pid }
+local function named(app)
+  return function(name, argv)
+    return basename(name) == app or basename(list(argv)[1]) == app
+  end
+end
+
+-- droid's subcommands that aren't chats.
+local DROID_COMMANDS = {
+  analytics = true, computer = true, daemon = true, doctor = true, exec = true,
+  find = true, help = true, loop = true, mcp = true, plugin = true,
+  search = true, update = true,
+}
+
+-- The chat programs rex-durable knows, in the order a pane's processes are
+-- tried. Each entry recognizes its program, finds the conversation it is on,
+-- and builds the arguments that resume it. values and switches are the options
+-- kept on reopen; anything else on the original command line, such as an
+-- internal relaunch flag, is dropped. session_file_held marks the agents that
+-- keep the session's file open, so a held file means the chat is running.
+M.AGENTS = {
+  {
+    app = "fx",
+    matches = named("fx"),
+    -- fx holds ~/.fx/sessions/v2/<id>/lock (older: ~/.fx/sessions/<id>/session.lock).
+    session_from_files = function(files, home)
+      for _, f in ipairs(list(files)) do
+        local rest = under(f, (home or HOME) .. "/.fx/sessions/")
+        if rest then
+          local id = rest:match("^v2/([%w_%-]+)/lock$")
+          if id then return id, nil, "v2" end
+          id = rest:match("^([%w_%-]+)/session%.lock$")
+          if id then return id, nil, "v1" end
+        end
+      end
+    end,
+    values = { ["--model"] = true, ["--effort"] = true, ["--provider"] = true,
+               ["--add-dir"] = true, ["--context-limit"] = true },
+    switches = { ["--fast"] = true, ["--no-fast"] = true, ["--ultrafast"] = true,
+                 ["--no-ultrafast"] = true, ["--no-additional-dirs"] = true,
+                 ["--sessions-v2"] = true },
+    session_file_held = true,
+    -- The lock's path, rebuilt from the session for saves that predate it
+    -- being recorded.
+    session_path = function(pane)
+      return HOME .. "/.fx/sessions/" ..
+        (pane.store == "v2" and ("v2/" .. pane.id .. "/lock") or (pane.id .. "/session.lock"))
+    end,
+    resume = function(id, kept, ctx)
+      local out, has_v2 = {}, false
+      for _, option in ipairs(kept) do
+        if option == "--sessions-v2" then
+          if ctx.accepts(ctx.exe, "--sessions-v2") and not has_v2 then
+            has_v2 = true
+            out[#out + 1] = option
+          end
+        else
+          out[#out + 1] = option
+        end
+      end
+      if ctx.pane.store == "v2" and not has_v2 and ctx.accepts(ctx.exe, "--sessions-v2") then
+        out[#out + 1] = "--sessions-v2"
+      end
+      out[#out + 1] = "--resume"
+      out[#out + 1] = id
+      return out
+    end,
+  },
+  {
+    app = "claude",
+    matches = function(name, argv) return is_app("claude", name, argv) end,
+    -- Claude Code writes ~/.claude/projects/<folder>/<id>.jsonl.
+    session_from_files = function(files, home)
+      for _, f in ipairs(list(files)) do
+        if under(f, (home or HOME) .. "/.claude/projects/") then
+          local id = f:match("/(" .. UUID .. ")%.jsonl$")
+          if id then return id, f end
+        end
+      end
+    end,
+    -- `claude --resume <id>`, `claude -r <id>`, or `claude --session-id <id>`.
+    session_from_argv = function(argv)
+      argv = list(argv)
+      for i = 1, #argv - 1 do
+        local a, b = argv[i], argv[i + 1]
+        if (a == "--resume" or a == "-r" or a == "--session-id")
+          and b:match("^" .. UUID .. "$") then return b end
+      end
+      for _, a in ipairs(argv) do
+        local id = a:match("^%-%-resume=(" .. UUID .. ")$")
+          or a:match("^%-%-session%-id=(" .. UUID .. ")$")
+        if id then return id end
+      end
+    end,
+    session_files = function(cwd, home)
+      return list_dir((home or HOME) .. "/.claude/projects/" .. M.claude_slug(cwd), ".jsonl")
+    end,
+    id_from_file = function(path) return path:match("/(" .. UUID .. ")%.jsonl$") end,
+    values = { ["--model"] = true, ["--permission-mode"] = true, ["--add-dir"] = true,
+               ["--settings"] = true, ["--agent"] = true },
+    switches = { ["--dangerously-skip-permissions"] = true },
+    resume = function(id, kept)
+      local out = {}
+      for _, word in ipairs(kept) do out[#out + 1] = word end
+      out[#out + 1] = "--resume"
+      out[#out + 1] = id
+      return out
+    end,
+  },
+  {
+    app = "codex",
+    matches = function(name, argv) return is_app("codex", name, argv) end,
+    -- Codex writes ~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl.
+    session_from_files = function(files, home)
+      for _, f in ipairs(list(files)) do
+        if under(f, (home or HOME) .. "/.codex/sessions/") then
+          local id = f:match("rollout%-.*%-(" .. UUID .. ")%.jsonl$")
+          if id then return id, f end
+        end
+      end
+    end,
+    -- `codex resume <id>`.
+    session_from_argv = function(argv)
+      argv = list(argv)
+      for i = 1, #argv - 1 do
+        if argv[i] == "resume" and argv[i + 1]:match("^" .. UUID .. "$") then
+          return argv[i + 1]
+        end
+      end
+    end,
+    session_files = function(cwd, home, age)
+      local minutes = tostring(math.floor((age or 0) / 60) + 2)
+      local out = {}
+      for _, path in ipairs(lines(stdout_of({ "find", (home or HOME) .. "/.codex/sessions",
+                                            "-name", "rollout-*.jsonl", "-mmin", "-" .. minutes }))) do
+        if codex_cwd(path) == cwd then out[#out + 1] = path end
+      end
+      return out
+    end,
+    id_from_file = function(path) return path:match("%-(" .. UUID .. ")%.jsonl$") end,
+    values = { ["-m"] = true, ["--model"] = true, ["-p"] = true, ["--profile"] = true,
+               ["-s"] = true, ["--sandbox"] = true, ["-a"] = true,
+               ["--ask-for-approval"] = true, ["--add-dir"] = true, ["-c"] = true,
+               ["--config"] = true },
+    switches = { ["--dangerously-bypass-approvals-and-sandbox"] = true,
+                 ["--search"] = true, ["--oss"] = true },
+    session_file_held = true,
+    resume = function(id, kept)
+      local out = { "resume" }
+      for _, word in ipairs(kept) do out[#out + 1] = word end
+      out[#out + 1] = id
+      return out
+    end,
+  },
+  {
+    app = "devin",
+    matches = named("devin"),
+    -- The `devin acp` child holds
+    -- ~/.local/share/devin/cli/session_locks/<name>.lock.
+    session_from_files = function(files, home)
+      for _, f in ipairs(list(files)) do
+        local rest = under(f, (home or HOME) .. "/.local/share/devin/cli/session_locks/")
+        if rest then
+          local id = rest:match("^([%w%-]+)%.lock$")
+          if id then return id, f end
+        end
+      end
+    end,
+    -- `devin -r <name>` or `devin --resume <name>`.
+    session_from_argv = function(argv)
+      argv = list(argv)
+      for i = 1, #argv - 1 do
+        local a, b = argv[i], argv[i + 1]
+        if (a == "-r" or a == "--resume") and b:match("^%w[%w%-]*$") then return b end
+      end
+      for _, a in ipairs(argv) do
+        local id = a:match("^%-%-resume=(%w[%w%-]*)$")
+        if id then return id end
+      end
+    end,
+    values = { ["--permission-mode"] = true, ["--config"] = true },
+    switches = { ["--sandbox"] = true },
+    session_file_held = true,
+    -- `devin -r` keeps the session's saved model, so --model is never kept.
+    resume = function(id, kept)
+      local out = { "-r", id }
+      for _, word in ipairs(kept) do out[#out + 1] = word end
+      return out
+    end,
+  },
+  {
+    app = "droid",
+    matches = function(name, argv)
+      argv = list(argv)
+      if not (basename(name) == "droid" or basename(argv[1]) == "droid") then return false end
+      return not DROID_COMMANDS[argv[2]]
+    end,
+    -- droid keeps no per-session file open; its sessions are
+    -- ~/.factory/sessions/<folder>/<id>.jsonl, found by the folder fallback.
+    session_from_argv = function(argv)
+      argv = list(argv)
+      for i = 1, #argv - 1 do
+        local a, b = argv[i], argv[i + 1]
+        if (a == "--resume" or a == "-r" or a == "resume")
+          and b:match("^" .. UUID .. "$") then return b end
+      end
+      for _, a in ipairs(argv) do
+        local id = a:match("^%-%-resume=(" .. UUID .. ")$")
+        if id then return id end
+      end
+    end,
+    session_files = function(cwd, home)
+      return list_dir((home or HOME) .. "/.factory/sessions/" .. M.droid_slug(cwd), ".jsonl")
+    end,
+    id_from_file = function(path) return path:match("/(" .. UUID .. ")%.jsonl$") end,
+    values = { ["--auto"] = true, ["--settings"] = true },
+    switches = {},
+    resume = function(id, kept)
+      local out = {}
+      for _, word in ipairs(kept) do out[#out + 1] = word end
+      out[#out + 1] = "--resume"
+      out[#out + 1] = id
+      return out
+    end,
+  },
+}
+
+local function agent_named(app)
+  for _, agent in ipairs(M.AGENTS) do
+    if agent.app == app then return agent end
+  end
+end
+
+-- A process's open files plus its descendants': an agent's session file is
+-- often held by a child, like devin's `devin acp`.
+local function files_of(p, info)
+  local out = list(info.files[p.pid])
+  for _, dpid in ipairs(descendants_of(p.pid, info.children or {}, SCAN_DEPTH)) do
+    for _, f in ipairs(info.files[dpid] or {}) do out[#out + 1] = f end
+  end
+  return out
+end
+
+-- The processes a tab might be running a chat in: the foreground process,
+-- then its descendants (a `command`-style wrapper puts the real agent one
+-- level down), then the ancestors the terminal reported.
+local function agent_candidates(proc, info)
+  local out, seen = {}, {}
+  local function add(p)
+    if p and p.pid and not seen[p.pid] then seen[p.pid] = true; out[#out + 1] = p end
+  end
+  if proc.foreground then add(proc.foreground) end
+  if proc.foreground and proc.foreground.pid then
+    for _, dpid in ipairs(descendants_of(proc.foreground.pid, info.children or {}, SCAN_DEPTH)) do
+      add({ pid = dpid })
     end
   end
+  for _, p in ipairs(M.chain_of(proc)) do add(p) end
+  return out
+end
+
+local function chat_in(p, info)
+  local argv = argv_of(p.pid, info.ps[p.pid])
+  local name = p.name or argv[1]
+  for _, agent in ipairs(M.AGENTS) do
+    if agent.matches(name, argv) then
+      local id, file, store
+      if agent.session_from_files then
+        id, file, store = agent.session_from_files(files_of(p, info), HOME)
+      end
+      if not id and agent.session_from_argv then id = agent.session_from_argv(argv) end
+      return { kind = "chat", app = agent.app, id = id, session_file = file,
+               store = store, argv = argv, pid = p.pid }
+    end
+  end
+end
+
+-- `command X` and `[shell] /usr/bin/command X` are transparent launchers; the
+-- command typed back is X's own arguments.
+local function unwrap_launcher(argv)
+  argv = list(argv)
+  local i = 1
+  if SHELLS[shell_name(argv[i])] then i = i + 1 end
+  if basename(argv[i]) == "command" then
+    local out = {}
+    for j = i + 1, #argv do out[#out + 1] = argv[j] end
+    return out
+  end
+  return argv
 end
 
 -- What a tab is running: a chat, another program, or just its shell.
@@ -420,7 +698,7 @@ function M.describe(proc, info)
   local outer = chain[#chain]
   local inner = {}
   for i = 1, is_shell(outer) and #chain - 1 or #chain do inner[i] = chain[i] end
-  for _, p in ipairs(inner) do
+  for _, p in ipairs(agent_candidates(proc, info)) do
     local chat = chat_in(p, info)
     if chat then
       chat.cwd = p.cwd or outer.cwd or home
@@ -430,42 +708,23 @@ function M.describe(proc, info)
   if #inner == 0 then return { kind = "shell", cwd = outer.cwd or home } end
   local top = inner[#inner]
   return { kind = "program", cwd = top.cwd or outer.cwd or home,
-           argv = argv_of(top.pid, info.ps[top.pid]) }
-end
-
-local function codex_cwd(path)
-  local f = io.open(path, "rb")
-  if not f then return nil end
-  local first = f:read("*l")
-  f:close()
-  local meta = first and rex.json.decode(first)
-  local payload = type(meta) == "table" and (meta.payload or meta) or {}
-  return payload.cwd
+           argv = unwrap_launcher(argv_of(top.pid, info.ps[top.pid])) }
 end
 
 -- A chat that keeps no session file open and named none on its command line:
 -- use the newest session file for its folder written since it started. Only
 -- when it is the only such chat in that folder; otherwise it isn't certain.
 local function newest_session_file(pane, info)
+  local agent = agent_named(pane.app)
+  if not (agent and agent.session_files) then return nil end
   local age = (info.ps[pane.pid] or {}).age or 0
   local since = info.now - age - 5
-  local candidates = {}
-  if pane.app == "claude" then
-    candidates = list_dir(HOME .. "/.claude/projects/" .. M.claude_slug(pane.cwd), ".jsonl")
-  else
-    local minutes = tostring(math.floor(age / 60) + 2)
-    for _, path in ipairs(lines(stdout_of({ "find", HOME .. "/.codex/sessions", "-name",
-                                            "rollout-*.jsonl", "-mmin", "-" .. minutes }))) do
-      if codex_cwd(path) == pane.cwd then candidates[#candidates + 1] = path end
-    end
-  end
   local best, best_time
-  for path, t in pairs(mtimes(candidates)) do
+  for path, t in pairs(mtimes(agent.session_files(pane.cwd, HOME, age))) do
     if t >= since and (not best_time or t > best_time) then best, best_time = path, t end
   end
   if not best then return nil end
-  if pane.app == "claude" then return best:match("/(" .. UUID .. ")%.jsonl$"), best end
-  return best:match("%-(" .. UUID .. ")%.jsonl$"), best
+  return agent.id_from_file(best), best
 end
 
 local function resolve_chats(pending, info)
@@ -523,7 +782,11 @@ end
 local function collect()
   local status = assert(rex.call("server.status"))
   local listing = rex.call("session.list") or {}
-  local raw, pids = {}, {}
+  local raw, pids, seen_pids = {}, {}, {}
+  local foregrounds = {}
+  local function add_pid(pid)
+    if pid and not seen_pids[pid] then seen_pids[pid] = true; pids[#pids + 1] = pid end
+  end
   for _, s in ipairs(list(listing.sessions)) do
     rex.session.attach{ session_id = s.session_id }
     local view, err = rex.session.view{ session_id = s.session_id }
@@ -536,7 +799,10 @@ local function collect()
             local proc = rex.block.call(TERMINAL, "process",
               { session_id = s.session_id, block_id = b.block_id }) or {}
             entry.procs[b.block_id] = proc
-            for _, p in ipairs(M.chain_of(proc)) do pids[#pids + 1] = p.pid end
+            for _, p in ipairs(M.chain_of(proc)) do add_pid(p.pid) end
+            if proc.foreground and proc.foreground.pid then
+              foregrounds[#foregrounds + 1] = proc.foreground.pid
+            end
           end
         end
       end
@@ -544,7 +810,14 @@ local function collect()
     raw[#raw + 1] = entry
   end
 
-  local info = { ps = processes(pids), files = open_files(pids), now = os.time() }
+  -- Chats hide below the foreground process: a `command`-style wrapper runs
+  -- the real agent as its child. One ps for every pane's subtree.
+  local children = children_map()
+  for _, pid in ipairs(foregrounds) do
+    for _, dpid in ipairs(descendants_of(pid, children, SCAN_DEPTH)) do add_pid(dpid) end
+  end
+  local info = { ps = processes(pids), files = open_files(pids), now = os.time(),
+                 children = children }
   local sessions, pending = {}, {}
   for _, entry in ipairs(raw) do
     if entry.view then
@@ -629,6 +902,35 @@ local function load_source(name)
   return load_snapshots()[1]
 end
 
+-- The one saved session a session= argument names, by label or session id.
+local function select_sessions(snap, session)
+  local matches = {}
+  for _, s in ipairs(list(snap.sessions)) do
+    if s.label == session or s.session_id == session then matches[#matches + 1] = s end
+  end
+  if #matches == 0 then error("no session " .. tostring(session) .. " in the save", 0) end
+  if #matches > 1 then error("more than one session matches " .. tostring(session), 0) end
+  return matches
+end
+
+-- The pinned checkpoints, newest first: name, when saved, and session labels.
+local function list_checkpoints()
+  local all = {}
+  for _, path in ipairs(list_dir(CHECKPOINT_DIR, ".json")) do
+    local snap = read_json(path)
+    if type(snap) == "table" and snap.saved_at then
+      local sessions = {}
+      for _, s in ipairs(list(snap.sessions)) do
+        sessions[#sessions + 1] = { label = s.label, session_id = s.session_id }
+      end
+      all[#all + 1] = { name = basename(path):gsub("%.json$", ""),
+                        saved_at = snap.saved_at, sessions = sessions }
+    end
+  end
+  table.sort(all, function(a, b) return a.saved_at > b.saved_at end)
+  return all
+end
+
 -- One idle shell in the home folder: what Rex opens by default.
 function M.is_default_session(s)
   local windows = list(s.windows)
@@ -665,8 +967,8 @@ function M.summary(snap)
     end
   end
   local parts = {}
-  for _, app in ipairs({ "fx", "claude", "codex" }) do
-    if apps[app] then parts[#parts + 1] = apps[app] .. " " .. app end
+  for _, agent in ipairs(M.AGENTS) do
+    if apps[agent.app] then parts[#parts + 1] = apps[agent.app] .. " " .. agent.app end
   end
   local text = string.format("%d sessions, %d tabs, %d chats", sessions, tabs, chats)
   if #parts > 0 then text = text .. " (" .. table.concat(parts, ", ") .. ")" end
@@ -718,29 +1020,16 @@ end
 
 function M.resume_argv(pane, accepts)
   accepts = accepts or fx_accepts
+  local agent = agent_named(pane.app)
+  if not agent then error("no agent " .. tostring(pane.app), 0) end
   local exe = chat_executable(pane)
-  local argv = { exe }
-  if pane.app == "codex" then argv[#argv + 1] = "resume" end
-  local has_v2 = false
-  for _, option in ipairs(M.kept_options(pane.argv, M.CHATS[pane.app])) do
-    if option == "--sessions-v2" then
-      if accepts(exe, "--sessions-v2") and not has_v2 then
-        has_v2 = true
-        argv[#argv + 1] = option
-      end
-    else
-      argv[#argv + 1] = option
-    end
+  local ctx = { pane = pane, exe = exe, accepts = accepts }
+  -- Chats are typed by name, never by path, so a shell function that wraps
+  -- the agent (secrets, aliases) still runs.
+  local argv = { pane.app }
+  for _, word in ipairs(agent.resume(pane.id, M.kept_options(pane.argv, agent), ctx)) do
+    argv[#argv + 1] = word
   end
-  if pane.app == "fx" then
-    if pane.store == "v2" and not has_v2 and accepts(exe, "--sessions-v2") then
-      argv[#argv + 1] = "--sessions-v2"
-    end
-    argv[#argv + 1] = "--resume"
-  elseif pane.app == "claude" then
-    argv[#argv + 1] = "--resume"
-  end
-  argv[#argv + 1] = pane.id
   return argv
 end
 
@@ -764,14 +1053,13 @@ local function open_chats(saved, live)
     for _, w in ipairs(list(s.windows)) do
       for _, p in ipairs(M.panes(w.layout)) do
         if p.kind == "chat" then
-          local path = p.session_file
-          if p.app == "fx" then
-            path = HOME .. "/.fx/sessions/" ..
-              (p.store == "v2" and ("v2/" .. p.id .. "/lock") or (p.id .. "/session.lock"))
-          end
-          if path and p.app ~= "claude" then
-            paths[#paths + 1] = path
-            owner[path] = p.app .. ":" .. p.id
+          local agent = agent_named(p.app)
+          if agent and agent.session_file_held then
+            local path = agent.session_path and agent.session_path(p) or p.session_file
+            if path then
+              paths[#paths + 1] = path
+              owner[path] = p.app .. ":" .. p.id
+            end
           end
         end
       end
@@ -925,6 +1213,7 @@ local function create_layout(node, open, leaves)
   local p = node.pane
   leaves[#leaves + 1] = p
   local options = {}
+  if args.shell then options.shell = args.shell end
   if p.cwd and dir_exists(p.cwd) then options.cwd = p.cwd end
   local key = p.kind == "chat" and (p.app .. ":" .. p.id)
   if not (key and open[key]) then
@@ -937,63 +1226,207 @@ local function create_layout(node, open, leaves)
   return { block = block }
 end
 
+-- One saved session as a live one: its windows, labels, and focused panes.
+-- alongside names it "<label> (restored)" instead of taking the saved name.
+local function create_session(s, open, alongside)
+  if M.is_default_session(s) or #list(s.windows) == 0 then return nil end
+  local windows, leaves_by_window = {}, {}
+  for i, w in ipairs(s.windows) do
+    local leaves = {}
+    local window = { layout = create_layout(w.layout, open, leaves) }
+    if w.label then window.window_label = w.label end
+    windows[i], leaves_by_window[i] = window, leaves
+  end
+  local request = { initial_windows = windows }
+  if s.label then request.label = alongside and (s.label .. " (restored)") or s.label end
+  local result, err = rex.call("session.create", request)
+  if not result and request.label and not alongside then
+    -- The name may be taken; keep the session under a new one.
+    request.label = request.label .. " (restored)"
+    result, err = rex.call("session.create", request)
+  end
+  if not result then return nil, err end
+  rex.session.attach{ session_id = result.session_id }
+  -- Focus each window's focused pane, then the window that was active.
+  local active_block
+  for i, made_window in ipairs(list(result.initial_windows)) do
+    local focused = 1
+    for j, p in ipairs(leaves_by_window[i] or {}) do if p.focused then focused = j end end
+    local block_id = list(made_window.block_ids)[focused]
+    if block_id then
+      rex.session.focus_block{ session_id = result.session_id, block_id = block_id }
+      if s.windows[i].active then active_block = block_id end
+    end
+  end
+  if active_block then
+    rex.session.focus_block{ session_id = result.session_id, block_id = active_block }
+  end
+  rex.sleep(TYPE_DELAY)
+  return result
+end
+
 local function rebuild(saved, live)
   local open = open_chats(saved, live)
   local made = 0
   for _, s in ipairs(list(saved.sessions)) do
-    if not M.is_default_session(s) and #list(s.windows) > 0 then
-      local windows, leaves_by_window = {}, {}
-      for i, w in ipairs(s.windows) do
-        local leaves = {}
-        local window = { layout = create_layout(w.layout, open, leaves) }
-        if w.label then window.label = w.label end
-        windows[i], leaves_by_window[i] = window, leaves
-      end
-      local request = { initial_windows = windows }
-      if s.label then request.label = s.label end
-      local result, err = rex.call("session.create", request)
-      if not result and request.label then
-        -- The name may be taken; keep the session under a new one.
-        request.label = request.label .. " (restored)"
-        result, err = rex.call("session.create", request)
-      end
-      if result then
-        made = made + 1
-        log("  rebuilt session " .. tostring(s.label))
-        rex.session.attach{ session_id = result.session_id }
-        -- Focus each window's focused pane, then the window that was active.
-        local active_block
-        for i, made_window in ipairs(list(result.initial_windows)) do
-          local focused = 1
-          for j, p in ipairs(leaves_by_window[i] or {}) do if p.focused then focused = j end end
-          local block_id = list(made_window.block_ids)[focused]
-          if block_id then
-            rex.session.focus_block{ session_id = result.session_id, block_id = block_id }
-            if s.windows[i].active then active_block = block_id end
-          end
-        end
-        if active_block then
-          rex.session.focus_block{ session_id = result.session_id, block_id = active_block }
-        end
-        rex.sleep(TYPE_DELAY)
-      else
-        log("  couldn't rebuild session " .. tostring(s.label) .. ": " .. tostring(err))
-      end
+    local result, err = create_session(s, open)
+    if result then
+      made = made + 1
+      log("  rebuilt session " .. tostring(s.label))
+    elseif err then
+      log("  couldn't rebuild session " .. tostring(s.label) .. ": " .. tostring(err))
     end
   end
   return made
+end
+
+-- A saved window is already in the live session when a live window has the
+-- same id or the same label.
+local function window_present(saved_w, live_session)
+  for _, lw in ipairs(list(live_session.windows)) do
+    if lw.window_id == saved_w.window_id then return true end
+    if saved_w.label and lw.label == saved_w.label then return true end
+  end
+  return false
+end
+
+-- Add the saved session's windows the live one lacks, as new tabs.
+local function merge_session(s, live_session, open)
+  local added = 0
+  for _, w in ipairs(list(s.windows)) do
+    if not window_present(w, live_session) then
+      local leaves = {}
+      local request = { session_id = live_session.session_id,
+                        layout = create_layout(w.layout, open, leaves),
+                        window_label = w.label, focus = false }
+      local result, err = rex.call("session.new_window", request)
+      if not result then return added, err end
+      added = added + 1
+    end
+  end
+  return added
+end
+
+-- The first tab in a live session that isn't an idle shell, as "tab N runs X".
+local function busy_tab(session)
+  for wi, w in ipairs(list(session.windows)) do
+    local panes = M.panes(w.layout)
+    for pi, p in ipairs(panes) do
+      if p.kind ~= "shell" then
+        local what = p.kind == "chat" and (p.app .. " " .. tostring(p.id))
+          or M.join(list(p.argv))
+        local where = "tab " .. wi
+        if #panes > 1 then where = where .. " pane " .. pi end
+        return where .. " runs " .. (what ~= "" and what or "a program")
+      end
+    end
+  end
+end
+
+local function count_text(n, noun)
+  return n .. " " .. noun .. (n == 1 and "" or "s")
+end
+
+-- Bring saved sessions back: create the ones with no live namesake, and apply
+-- on_conflict where a live session has the saved label. Tells the outcome;
+-- when part of it couldn't be done the run fails with the same message.
+local function restore(saved, live, sessions, on_conflict)
+  local live_by_label = {}
+  for _, s in ipairs(list(live.sessions)) do
+    if s.label and not live_by_label[s.label] then live_by_label[s.label] = s end
+  end
+  local conflicts = {}
+  for _, s in ipairs(sessions) do
+    local lm = s.label and live_by_label[s.label]
+    if lm then conflicts[#conflicts + 1] = { saved = s, live = lm } end
+  end
+  if on_conflict ~= nil
+    and not ({ replace = true, alongside = true, merge = true })[on_conflict] then
+    error("on_conflict must be replace, alongside, or merge", 0)
+  end
+  if #conflicts > 0 then
+    if on_conflict == nil then
+      local names = {}
+      for _, c in ipairs(conflicts) do names[#names + 1] = '"' .. tostring(c.saved.label) .. '"' end
+      error("can't restore " .. table.concat(names, ", ") .. ": a live session has that label; " ..
+            "pass on_conflict=replace, on_conflict=alongside, or on_conflict=merge", 0)
+    end
+    if on_conflict == "replace" then
+      local busy = {}
+      for _, c in ipairs(conflicts) do
+        local tab = busy_tab(c.live)
+        if tab then busy[#busy + 1] = '"' .. tostring(c.saved.label) .. '" has ' .. tab end
+      end
+      if #busy > 0 then error("can't replace " .. table.concat(busy, "; "), 0) end
+    end
+  end
+  local open = open_chats(saved, live)
+  local created, replaced, merged, tabs_added = 0, 0, 0, 0
+  local problems = {}
+  for _, s in ipairs(sessions) do
+    local lm = s.label and live_by_label[s.label]
+    local label = tostring(s.label or s.session_id)
+    if not lm or on_conflict == "alongside" then
+      local result, err = create_session(s, open, lm ~= nil)
+      if result then created = created + 1
+      else problems[#problems + 1] = label .. ": " .. tostring(err) end
+    elseif on_conflict == "replace" then
+      -- Build the saved session aside first, so a failure leaves the live one
+      -- untouched; then close the live one and hand it the saved name.
+      local result, err = create_session(s, open, true)
+      if not result then
+        problems[#problems + 1] = label .. ": " .. tostring(err)
+      else
+        rex.session.attach{ session_id = lm.session_id }
+        local ok, destroy_err = rex.call("session.destroy", { session_id = lm.session_id })
+        if not ok then
+          created = created + 1
+          problems[#problems + 1] = label .. ": restored alongside, but the live session " ..
+            "couldn't be closed: " .. tostring(destroy_err)
+        else
+          rex.session.attach{ session_id = result.session_id }
+          local rok, rename_err = rex.call("session.set_label",
+            { session_id = result.session_id, label = s.label })
+          if rok then
+            replaced = replaced + 1
+          else
+            created = created + 1
+            problems[#problems + 1] = label .. ": the live session was replaced, but the " ..
+              "new one couldn't take the name: " .. tostring(rename_err)
+          end
+        end
+      end
+    else
+      rex.session.attach{ session_id = lm.session_id }
+      local n, merge_err = merge_session(s, lm, open)
+      if merge_err then
+        problems[#problems + 1] = label .. ": " .. tostring(merge_err)
+      else
+        merged = merged + 1
+        tabs_added = tabs_added + n
+      end
+    end
+  end
+  local parts = {}
+  if created > 0 then parts[#parts + 1] = count_text(created, "session") .. " created" end
+  if replaced > 0 then parts[#parts + 1] = count_text(replaced, "session") .. " replaced" end
+  if merged > 0 then parts[#parts + 1] = count_text(merged, "session") .. " merged" end
+  if tabs_added > 0 then parts[#parts + 1] = count_text(tabs_added, "tab") .. " added" end
+  local message = "Restore from " .. tostring(saved.saved_at)
+  if #parts > 0 then message = message .. ": " .. table.concat(parts, ", ")
+  else message = message .. ": nothing to do" end
+  if #problems > 0 then
+    message = message .. "; problems: " .. table.concat(problems, "; ")
+    tell(message)
+    error(message, 0)
+  end
+  tell(message .. ".")
 end
 
 ---------------------------------------------------------------------------
 -- Modes
 
 local function read_state() return read_json(STATE_FILE) or {} end
-
--- Print a result; actions from the command palette also show it as a notification.
-local function tell(message)
-  print(message)
-  if args.palette == true then notify(message) end
-end
 
 local function startup()
   ensure_dirs()
@@ -1120,9 +1553,36 @@ local function main()
   if mode == "checkpoint" then
     ensure_dirs()
     local snap = save()
+    if args.session then
+      local filtered = {}
+      for k, v in pairs(snap) do filtered[k] = v end
+      filtered.sessions = select_sessions(snap, args.session)
+      snap = filtered
+    end
     local name = args.name or os.date("%Y%m%d-%H%M%S")
     write_json(checkpoint_path(name), snap)
     tell("Pinned checkpoint " .. name .. ": " .. (M.summary(snap)))
+    return
+  end
+  if mode == "checkpoints" then
+    local all = list_checkpoints()
+    if args.json == true then
+      print(rex.json.encode(all))
+    else
+      for _, c in ipairs(all) do
+        local labels = {}
+        for _, s in ipairs(c.sessions) do labels[#labels + 1] = s.label or s.session_id end
+        print(string.format("%s (%s): %s", c.name, c.saved_at, table.concat(labels, ", ")))
+      end
+    end
+    return
+  end
+  if mode == "restore" then
+    local saved = args.from and load_source(args.from) or load_snapshots()[1]
+    if not saved then print("No save to restore from.") return end
+    local live = collect()
+    local chosen = args.session and select_sessions(saved, args.session) or list(saved.sessions)
+    restore(saved, live, chosen, args.on_conflict)
     return
   end
   if mode == "reopen" then
@@ -1153,7 +1613,7 @@ local function main()
     return
   end
   error("unknown mode " .. tostring(mode) ..
-        "; use watch, status, save, reopen, checkpoint, rebuild, or version", 0)
+        "; use watch, status, save, reopen, checkpoint, checkpoints, restore, rebuild, or version", 0)
 end
 
 -- For the tests: the helpers that read processes and files.
