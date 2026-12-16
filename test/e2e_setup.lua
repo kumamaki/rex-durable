@@ -28,6 +28,8 @@ assert(rex.call("session.create", { label = "work", initial_windows = {
   { layout = tab("/bin/sh /usr/bin/command " .. q(bin .. "/claude") ..
                  " --resume " .. WRAPPED_CLAUDE) },
   { layout = tab(q(bin .. "/droid")) },    -- its session file is written, not held
+  { layout = tab("/bin/sh /usr/bin/command " .. q(bin .. "/agy") ..
+                 " --dangerously-skip-permissions"), window_label = not empty and "Launch" or nil },
 } }))
 assert(rex.call("session.create", { label = "side", initial_windows = {
   { layout = tab(q(bin .. "/fx") .. " --resume FXB") },

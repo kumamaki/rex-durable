@@ -51,59 +51,48 @@ local function live_sessions()
   return listing.sessions or {}
 end
 
--- The pinned checkpoints, from `rex do durable.lua mode=checkpoints json=true`.
-local function checkpoints()
-  local r, err = rex.exec(rex_do("checkpoints", { "json=true" }), { timeout = 20 })
+-- Saved arrangements and background server snapshots, from
+-- `rex do durable.lua mode=checkpoints json=true snapshots=true`.
+local function sources()
+  local r, err = rex.exec(rex_do("checkpoints", { "json=true", "snapshots=true" }), { timeout = 20 })
   if not r then error("rex-durable: " .. tostring(err), 0) end
-  if not r.ok then error("rex-durable: " .. tostring(r.stderr or "couldn't list checkpoints"), 0) end
+  if not r.ok then error("rex-durable: " .. tostring(r.stderr or "couldn't list arrangements"), 0) end
   local all = rex.json.decode((r.stdout or ""):gsub("%s+$", ""))
-  if type(all) ~= "table" then error("rex-durable: couldn't read the checkpoint list", 0) end
+  if type(all) ~= "table" then error("rex-durable: couldn't read the arrangement list", 0) end
   return all
 end
 
--- The saved sessions a restore would hit a live session with that label.
+-- Saved sessions that match a live session by session_id or label.
 local function conflicting_labels(entry, scope, live)
-  local labels = {}
+  local by_id, by_label = {}, {}
   for _, s in ipairs(live or {}) do
-    if s.label then labels[s.label] = true end
+    if s.session_id then by_id[s.session_id] = s end
+    if s.label then by_label[s.label] = s end
   end
   local out = {}
   for _, s in ipairs(entry.sessions or {}) do
-    if (scope == ALL or s.session_id == scope) and s.label and labels[s.label] then
-      out[#out + 1] = s.label
+    if scope == ALL or s.session_id == scope then
+      local hit = (s.session_id and by_id[s.session_id]) or (s.label and by_label[s.label])
+      if hit then
+        out[#out + 1] = s.label or hit.label or s.session_id
+      end
     end
   end
   return out
 end
 
 rex.action{
-  name = "durable_reopen",
-  title = "Reopen Programs in Their Tabs",
-  category = "rex-durable",
-  keywords = "durable restore resume reopen programs chats sessions fx claude codex devin droid",
-  run = function() start("reopen") end,
-}
-
-rex.action{
-  name = "durable_save",
-  title = "Save Open Programs Now",
-  category = "rex-durable",
-  keywords = "durable save snapshot sessions programs",
-  run = function() start("save") end,
-}
-
-rex.action{
   name = "durable_save_arrangement",
   title = "Save Arrangement…",
   category = "rex-durable",
-  keywords = "durable save arrangement checkpoint pin sessions layout",
+  keywords = "durable save arrangement checkpoint pin sessions layout tabs agy claude codex devin droid fx",
   run = function()
     if not rex.ui then error("rex-durable: Save Arrangement needs a newer Rex", 0) end
     local sessions = live_sessions()
     local items = { { id = ALL, title = "All sessions", icon = "server" } }
     for _, s in ipairs(sessions) do
       items[#items + 1] = { id = s.session_id, title = s.label or s.session_id,
-                            subtitle = s.session_id, icon = "person" }
+                            subtitle = s.session_id, icon = "terminal" }
     end
     local scope = rex.ui.pick{ title = "Save arrangement", items = items }
     if scope == nil then return end
@@ -120,25 +109,29 @@ rex.action{
   name = "durable_restore_arrangement",
   title = "Restore Arrangement…",
   category = "rex-durable",
-  keywords = "durable restore arrangement checkpoint sessions layout",
+  keywords = "durable restore resume reopen arrangement checkpoint sessions layout tabs programs chats agy claude codex devin droid fx",
   run = function()
     if not rex.ui then error("rex-durable: Restore Arrangement needs a newer Rex", 0) end
-    local all = checkpoints()
-    if #all == 0 then error("rex-durable: no saved arrangements yet; use Save Arrangement…", 0) end
+    local all = sources()
+    if #all == 0 then error("rex-durable: no saved arrangements or snapshots yet; use Save Arrangement…", 0) end
     local items = {}
     for _, c in ipairs(all) do
-      items[#items + 1] = { id = c.name, title = c.name,
-        subtitle = c.saved_at .. " · " .. tostring(#(c.sessions or {})) .. " sessions",
-        icon = "clock" }
+      local id = c.id or c.name
+      local icon = c.kind == "snapshot" and "clock" or "star"
+      local when = c.saved_local or c.saved_at
+      local detail = c.summary or (tostring(#(c.sessions or {})) .. " sessions")
+      items[#items + 1] = { id = id, title = c.name,
+        subtitle = when .. " · " .. detail,
+        icon = icon }
     end
-    local name = rex.ui.pick{ title = "Restore arrangement", items = items }
-    if name == nil then return end
+    local chosen = rex.ui.pick{ title = "Restore arrangement", items = items }
+    if chosen == nil then return end
     local entry
-    for _, c in ipairs(all) do if c.name == name then entry = c break end end
+    for _, c in ipairs(all) do if (c.id or c.name) == chosen then entry = c break end end
     local scope_items = { { id = ALL, title = "All sessions", icon = "server" } }
     for _, s in ipairs(entry.sessions or {}) do
       scope_items[#scope_items + 1] = { id = s.session_id,
-        title = s.label or s.session_id, subtitle = s.session_id, icon = "person" }
+        title = s.label or s.session_id, subtitle = s.session_id, icon = "terminal" }
     end
     local scope = rex.ui.pick{ title = "Restore which sessions", items = scope_items }
     if scope == nil then return end
@@ -149,17 +142,19 @@ rex.action{
         title = "Session" .. (#conflicts > 1 and "s" or "") ..
           " already open: " .. table.concat(conflicts, ", "),
         items = {
-          { id = "replace", title = "Replace",
-            subtitle = "Close the live session and restore the saved one" },
-          { id = "alongside", title = "Open alongside",
-            subtitle = "Restore as a new session" },
+          { id = "fill", title = "Fill idle tabs",
+            subtitle = "Restore pane screens, tab names, commands, and missing tabs" },
           { id = "merge", title = "Merge missing tabs",
             subtitle = "Add saved tabs the live session lacks" },
+          { id = "alongside", title = "Open alongside",
+            subtitle = "Restore as a new session" },
+          { id = "replace", title = "Replace",
+            subtitle = "Close the idle live session and recreate it" },
         } }
       if choice == nil then return end
       on_conflict = choice
     end
-    start("restore", restore_args(name, scope, on_conflict))
+    start("restore", restore_args(chosen, scope, on_conflict))
   end,
 }
 

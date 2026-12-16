@@ -78,9 +78,9 @@ mkdir -p "$data"
 cp "$here/durable.lua" "$script.new" && mv "$script.new" "$script"
 say "Installed $script"
 
-# A PATH for the service, so it finds lsof, fx, claude, and codex.
+# A PATH for the service, so it finds lsof and installed coding agents.
 service_path="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-for tool in fx claude codex; do
+for tool in agy fx claude codex devin droid; do
   where=$(command -v "$tool" 2>/dev/null || true)
   case "$where" in
     /*)
@@ -188,6 +188,6 @@ else
 fi
 
 say ""
-say "Done. rex-durable now saves what runs in your tabs and brings it back after a restart."
+say "Done. rex-durable saves your tabs in the background; restore arrangements from the Rex command palette."
 say "Check on it any time with:"
 say "  \"$rex\" do \"$script\" mode=status"

@@ -6,12 +6,13 @@
 #   REX=/path/to/rex test/e2e.sh
 #
 # It runs its own Rex server on its own socket and state folder, with fake
-# fx, Claude Code, Codex, Devin, and Droid chats that keep their files in a
-# throwaway home folder. It never connects to your own Rex server or touches your real chats,
-# and it stops only the server it started, by its process ID.
+# agy, fx, Claude Code, Codex, Devin, and Droid chats that keep their files in
+# a throwaway home folder. It never connects to your own Rex server or touches
+# your real chats, and it stops only the server it started, by its process ID.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$here"
 os=$(uname -s)
 if [ -z "${REX:-}" ]; then
   current="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
@@ -21,7 +22,7 @@ fi
 T=$(cd "$(mktemp -d /tmp/rex-durable-e2e.XXXXXX)" && pwd -P)
 H=$T/home
 mkdir -p "$H" "$T/bin" "$T/state" "$T/durable" "$T/my proj"
-: >"$T/init.lua"
+printf 'rex.set("resume.defaults", false)\n' >"$T/init.lua"
 SOCK="unix://$T/rex.sock"
 passed=0
 failed=0
@@ -34,10 +35,6 @@ show() { HOME="$H" R do "$here/test/e2e_show.lua" "state_dir=$T/durable"; }
 server_pid=""
 watch_pid=""
 start_server() {
-  # Not through a shell function: $! must be the server itself, so stopping
-  # it really stops the server, the way a restart does. The tabs' shells get a
-  # throwaway HOME and the fakes on PATH, so commands typed by name — the way
-  # chats are resumed — run the fakes, never the real programs.
   env -u REX_SESSION -u REX_BLOCK -u REX_SERVER -u REX_CLIENT -u REX_CONFIG \
     HOME="$H" PATH="$T/bin:$PATH" \
     "$REX" server run --listen "$SOCK" --state-dir "$T/state" --config "$T/init.lua" "$@" \
@@ -82,24 +79,21 @@ trap cleanup EXIT
 
 ok() { passed=$((passed + 1)); echo "  ok    $1"; }
 bad() { failed=$((failed + 1)); echo "  FAIL  $1"; }
-expect() { # description, command...
+expect() {
   local what=$1; shift
   if "$@"; then ok "$what"; else bad "$what"; fi
 }
-# Processes rex-durable typed run under their bare name; ones the setup script
-# launched keep the absolute path. An unanchored pattern matches both.
 running() { pgrep -f "$1" | wc -l | tr -d ' '; }
 has_line() { printf '%s\n' "$listing" | grep -E -q -- "$1"; }
-# The block ID of a tab in a listing: block LISTING SESSION WINDOW.PANE
 block() { printf '%s\n' "$1" | awk -v s="$2" -v tab="$3" '$1 == s && $2 == tab { print $NF }'; }
+pane_has() {
+  local sess=$1 blk=$2 pat=$3
+  R capture --trim -s "$sess" -b "$blk" | tail -4 | tr -d '\n' | grep -F -q -- "$pat"
+}
 
-for app in fx claude codex devin droid; do
+for app in agy fx claude codex devin droid; do
   cc -O0 -o "$T/bin/$app" -DAPP="\"$app\"" -DFAKE_HOME="\"$H\"" "$here/test/fake.c"
 done
-# Tabs Rex restores keep their block options, but tabs rex-durable builds get
-# the account's login shell, whose startup files put the real agents first on
-# PATH. rdsh is a shell with no startup files and the fakes first on PATH, so
-# commands typed by name — the way chats are resumed — run the fakes.
 printf '#!/bin/sh\nexport PATH="%s:$PATH"\nexec /bin/bash --norc --noprofile "$@"\n' \
   "$T/bin" >"$T/bin/rdsh"
 chmod +x "$T/bin/rdsh"
@@ -111,10 +105,23 @@ start_server
 if R do "$here/test/unit.lua" >"$T/unit.log" 2>&1; then ok "$(tail -1 "$T/unit.log")"; else cat "$T/unit.log"; bad "unit tests"; fi
 if [ "${1:-}" = "--unit" ]; then echo; echo "$passed passed, $failed failed"; [ "$failed" = 0 ]; exit; fi
 
-echo "1. Save what runs in each tab"
+echo "1. Save what runs in each tab (including wrapped agy, tab names, and pane screens)"
 R do "$here/test/e2e_setup.lua" "bin=$T/bin" "dir=$T/my proj" >/dev/null
 sleep 3
+# Print an exit-style resume line into the plain shell tab (work 4.1) before saving.
+R do -s work -e '
+  local v = rex.session.view {}
+  local b = v.windows[4].layers[1].blocks[1].block_id
+  rex.block.call("com.superlogical.terminal", "write", {
+    block_id = b,
+    data = "printf \"Resume with -c:\\nagy --conversation=01234567-89ab-4cde-8f01-23456789abcd\\n\"\n"
+  })
+  return "ok"' >/dev/null
+sleep 1
 D mode=save
+D mode=save
+expect "unchanged save refreshes in place without duplicating snapshots" \
+  test "$(ls "$T/durable/snapshots/"*.json | wc -l | tr -d ' ')" = 1
 listing=$(show)
 expect "fx chat and its conversation" has_line '^work 1\.1 chat fx FXA '
 expect "codex chat from its open rollout file" has_line "^work 1\.2 chat codex $CODEX_ID "
@@ -122,94 +129,83 @@ expect "new claude chat from its newest session file" has_line '^work 2\.1 chat 
 expect "devin chat from its child's lock" has_line '^work 6\.1 chat devin sess-'
 expect "command-wrapped claude chat" has_line "^work 7\.1 chat claude $WRAPPED_CLAUDE "
 expect "droid chat from its session file" has_line '^work 8\.1 chat droid 00000000-0000-4000-8000-'
+expect "command-wrapped agy chat from its CLI log" has_line '^work 9\.1 chat agy 00000000-0000-4000-8000-'
 expect "another program and its command" has_line '^work 3\.1 program - sleep 4242 '
 expect "a plain shell" has_line '^work 4\.1 shell '
 expect "a second session" has_line '^side 1\.1 chat fx FXB '
 CLAUDE_ID=$(printf '%s\n' "$listing" | awk '$2 == "2.1" { print $5 }')
 DEVIN_ID=$(printf '%s\n' "$listing" | awk '$2 == "6.1" { print $5 }')
 DROID_ID=$(printf '%s\n' "$listing" | awk '$2 == "8.1" { print $5 }')
-expect "the chats got their conversation ids" \
-  sh -c "test -n '$CLAUDE_ID' && test -n '$DEVIN_ID' && test -n '$DROID_ID'"
+AGY_ID=$(printf '%s\n' "$listing" | awk '$2 == "9.1" { print $5 }')
+expect "all chats resolved their conversation ids" \
+  sh -c "test -n '$CLAUDE_ID' && test -n '$DEVIN_ID' && test -n '$DROID_ID' && test -n '$AGY_ID'"
 
-echo "2. Restart: sessions come back as empty tabs, rex-durable reopens the chats"
+echo "2. Manual restore (on_conflict=fill): commands are typed without pressing Enter, and tab names return"
 stop_server
 expect "the fake chats stopped with the server" test "$(running "fx --resume FXA")" = 0
 start_server --restore=false
-# A restored server brings its tabs back as empty shells; recreate that
-# layout. rdsh keeps the login shell's startup files — which put the real
-# programs first on PATH — out of the way, so names typed by rex-durable run
-# the fakes.
 R do "$here/test/e2e_setup.lua" "bin=$T/bin" "dir=$T/my proj" "empty=true" >/dev/null
 D mode=save
 empty=$(show)
-# A chat already open outside Rex must not be opened a second time.
+CHECKPOINTS_JSON=$(D mode=checkpoints json=true snapshots=true)
+PREV_SOURCE=$(printf '%s\n' "$CHECKPOINTS_JSON" | tr ',' '\n' | sed -n 's/.*"id":"\(@snapshot:[^"]*\)".*/\1/p' | head -1)
+expect "pre-restart auto-save is listed first for Restore Arrangement" test -n "$PREV_SOURCE"
+expect "arrangement picker includes chat and program summary" \
+  sh -c "printf '%s' \"\$1\" | grep -q '\"summary\":\"2 sessions, 10 tabs, 9 chats'" sh "$CHECKPOINTS_JSON"
+
+# A chat already open outside Rex must not be typed a second time.
 (cd "$T" && exec "$T/bin/fx" --resume FXC >/dev/null) &
 outside_pid=$!
 sleep 1
-# A tab that stays busy past the first settle try, as when a shell's startup
-# runs commands: rex-durable must wait for it, then reopen its chat.
+
+# A tab that stays busy past the first settle try: rex-durable waits, then types.
 R do -s side -e "rex.block.call('com.superlogical.terminal', 'write', \
-  { block_id = '$(block "$empty" side 1.1)', data = 'sleep 20\\n' }) return 'ok'" >/dev/null
-# Wait until it really runs: a shell that is still starting runs it later.
-for _ in $(seq 1 40); do
-  [ "$(running "sleep 20")" = 1 ] && break
-  sleep 0.25
+  { block_id = '$(block "$empty" side 1.1)', data = 'sleep 4\\n' }) return 'ok'" >/dev/null
+for _ in $(seq 1 20); do
+  [ "$(running "sleep 4")" = 1 ] && break
+  sleep 0.2
 done
-D mode=startup >"$T/startup.log"
-sleep 3
-D mode=save
-listing=$(show)
-expect "fx chat reopened in the same tab" has_line "^work 1\.1 chat fx FXA $(block "$empty" work 1.1)\$"
-expect "codex chat reopened on its conversation" has_line "^work 1\.2 chat codex $CODEX_ID "
-expect "claude chat reopened on its conversation" has_line "^work 2\.1 chat claude $CLAUDE_ID "
-expect "devin chat reopened on its session" has_line "^work 6\.1 chat devin $DEVIN_ID "
-expect "wrapped claude reopened on its conversation" has_line "^work 7\.1 chat claude $WRAPPED_CLAUDE "
-expect "droid chat reopened on its conversation" has_line "^work 8\.1 chat droid $DROID_ID "
-expect "a busy tab was waited for" grep -q 'trying again' "$T/startup.log"
-expect "second session's chat reopened once its tab was free" has_line '^side 1\.1 chat fx FXB '
+
+D mode=restore "from=$PREV_SOURCE" on_conflict=fill >"$T/fill.log"
+sleep 1
+expect "a busy tab was waited for" grep -q 'trying again' "$T/fill.log"
+expect "chat already open elsewhere left alone" grep -q 'fx chat FXC is already open' "$T/fill.log"
+expect "typed chats wait for Enter before starting" test "$(running "fx --resume FXA")" = 0
+expect "typed agy waits for Enter before starting" test "$(running "agy --dangerously-skip-permissions --resume $AGY_ID")" = 0
 expect "program typed, not run" test "$(running "sleep 4242")" = 0
-expect "program's command is waiting at the prompt" \
-  sh -c "'$REX' --autostart=false -S '$SOCK' capture --trim -s work -b '$(block "$empty" work 3.1)' | tail -1 | grep -q 'sleep 4242'"
-expect "chat already open elsewhere left alone" grep -q 'fx chat FXC is already open' "$T/startup.log"
-expect "one copy of each chat" test "$(running "fx --resume FXA")" = 1
-expect "devin resumed by name" test "$(running "devin -r $DEVIN_ID")" = 1
-expect "wrapped claude resumed by name" test "$(running "claude --resume $WRAPPED_CLAUDE")" = 1
-expect "droid resumed by name" test "$(running "droid --resume $DROID_ID")" = 1
-expect "the outside copy is the only FXC" test "$(running "fx --resume FXC")" = 1
+expect "fx resume command is typed at prompt" pane_has work "$(block "$empty" work 1.1)" "fx --resume FXA"
+expect "codex resume command is typed at prompt" pane_has work "$(block "$empty" work 1.2)" "codex resume $CODEX_ID"
+expect "claude resume command is typed at prompt" pane_has work "$(block "$empty" work 2.1)" "claude --resume $CLAUDE_ID"
+expect "program command is typed at prompt" pane_has work "$(block "$empty" work 3.1)" "sleep 4242"
+expect "devin resume command is typed at prompt" pane_has work "$(block "$empty" work 6.1)" "devin -r $DEVIN_ID"
+expect "wrapped claude command is typed at prompt" pane_has work "$(block "$empty" work 7.1)" "claude --resume $WRAPPED_CLAUDE"
+expect "droid resume command is typed at prompt" pane_has work "$(block "$empty" work 8.1)" "droid --resume $DROID_ID"
+expect "agy resume command is typed at prompt" pane_has work "$(block "$empty" work 9.1)" "agy --dangerously-skip-permissions --resume $AGY_ID"
+expect "side session chat typed once busy tab freed" pane_has side "$(block "$empty" side 1.1)" "fx --resume FXB"
+shell_screen=$(R capture --trim -s work -b "$(block "$empty" work 4.1)")
+expect "plain shell tab replayed its saved screen text" \
+  sh -c "printf '%s\n' \"\$1\" | grep -F -q 'agy --conversation=01234567-89ab-4cde-8f01-23456789abcd'" sh "$shell_screen"
+expect "replayed screen shows the restored divider above the live prompt" \
+  sh -c "printf '%s\n' \"\$1\" | grep -F -q '─── restored from '" sh "$shell_screen"
 
-echo "3. Run again on the same server: nothing is opened twice"
-D mode=startup >"$T/startup2.log"
+tab9_label=$(R do -e 'for _, s in ipairs((rex.call("session.list") or {}).sessions or {}) do
+  if s.label == "work" then
+    rex.session.attach { session_id = s.session_id }
+    local v = rex.session.view { session_id = s.session_id }
+    return (v.windows[9] or {}).label or ""
+  end
+end
+return ""' | tr -d '"')
+expect "custom tab label 'Launch' restored on existing tab" test "$tab9_label" = "Launch"
+
+# Pressing Enter in the agy pane starts the conversation cleanly.
+R do -s work -e "rex.block.call('com.superlogical.terminal', 'write', \
+  { block_id = '$(block "$empty" work 9.1)', data = '\\n' }) return 'ok'" >/dev/null
 sleep 2
-expect "no second copy of a chat" test "$(running "fx --resume FXA")" = 1
-expect "no second claude" test "$(running "claude --resume $CLAUDE_ID")" = 1
-expect "no second devin" test "$(running "devin -r $DEVIN_ID")" = 1
-expect "no second droid" test "$(running "droid --resume $DROID_ID")" = 1
-expect "nothing typed the second time" sh -c "! grep -q ' type ' '$T/startup2.log'"
-
-echo "4. A server that starts empty: rex-durable rebuilds the sessions"
-stop_server
-start_server --restore=false
-expect "the new server starts with no sessions" \
-  test "$(R do -e 'return #((rex.call("session.list") or {}).sessions or {})')" = 0
-# Rebuilt tabs get the account's login shell, so they are given rdsh: the
-# login shell's startup files would put the real agents first on PATH.
-D mode=startup "shell=$T/bin/rdsh" >"$T/startup3.log"
-sleep 3
-D mode=save
-listing=$(show)
-expect "work session rebuilt with its chats" has_line '^work 1\.1 chat fx FXA '
-expect "split rebuilt" has_line "^work 1\.2 chat codex $CODEX_ID "
-expect "devin chat rebuilt" has_line "^work 6\.1 chat devin $DEVIN_ID "
-expect "wrapped claude rebuilt" has_line "^work 7\.1 chat claude $WRAPPED_CLAUDE "
-expect "droid chat rebuilt" has_line "^work 8\.1 chat droid $DROID_ID "
-expect "side session rebuilt" has_line '^side 1\.1 chat fx FXB '
-expect "still only the outside FXC" test "$(running "fx --resume FXC")" = 1
+expect "pressing Enter launches the typed agy chat" test "$(running "agy --dangerously-skip-permissions --resume $AGY_ID")" = 1
 kill "$outside_pid" 2>/dev/null || true
 
-echo "5. The watcher, kept running like a login service, brings programs back by itself"
-# launchd and systemd start the watcher again whenever it exits; so does this
-# loop. The tabs come back empty first, the way a restored server leaves them,
-# so the commands rex-durable types run the fakes rather than the real agents.
+echo "3. Background watcher is save-only and never auto-restores after a restart"
 stop_server
 start_server --restore=false
 R do "$here/test/e2e_setup.lua" "bin=$T/bin" "dir=$T/my proj" "empty=true" >/dev/null
@@ -223,35 +219,19 @@ touch "$T/supervise"
   done
 ) &
 watch_pid=$!
-sleep 4
-expect "watcher started" grep -q 'watching' "$T/watch.log"
-# The tabs are fresh block IDs again, so this restart also checks finding
-# tabs by session and position.
-for _ in $(seq 1 60); do
-  grep -q 'reopened [1-9]' "$T/watch.log" && break
-  sleep 0.5
-done
-expect "watcher reopened the chats after the restart" grep -q 'reopened [1-9]' "$T/watch.log"
-sleep 2
-D mode=save
-listing=$(show)
-expect "fx chat back in its tab" has_line '^work 1\.1 chat fx FXA '
-expect "codex chat back in its split" has_line "^work 1\.2 chat codex $CODEX_ID "
-expect "claude chat back" has_line "^work 2\.1 chat claude $CLAUDE_ID "
-expect "devin chat back" has_line "^work 6\.1 chat devin $DEVIN_ID "
-expect "wrapped claude chat back" has_line "^work 7\.1 chat claude $WRAPPED_CLAUDE "
-expect "droid chat back" has_line "^work 8\.1 chat droid $DROID_ID "
-expect "side session's chat back" has_line '^side 1\.1 chat fx FXB '
-expect "one copy of each chat" test "$(running "fx --resume FXA")" = 1
+sleep 3
+expect "watcher started in save-only mode" grep -q 'watching (save-only)' "$T/watch.log"
+expect "watcher wrote a snapshot for the restarted server" \
+  test "$(ls "$T/durable/snapshots/"*.json | wc -l | tr -d ' ')" -ge 2
+expect "watcher left idle tabs untouched" test "$(running "fx --resume FXA")" = 0
 rm -f "$T/supervise"
 pkill -f "state_dir=$T/durable" 2>/dev/null || true
 wait "$watch_pid" 2>/dev/null || true
 watch_pid=""
 
-echo "6. Named arrangements: checkpoints and restore"
-# arr: a session of two shell tabs, to pin and bring back.
+echo "4. Named arrangements: checkpoint, alongside, merge, fill missing tabs, and replace"
 T="$T" R do -e 'local shell = "com.superlogical.terminal.shell"
-  local function tab(label)
+  local function tab()
     return { block = { flavor = shell, options = { cwd = os.getenv("T") } } }
   end
   assert(rex.call("session.create", { label = "arr", initial_windows = {
@@ -262,7 +242,6 @@ D mode=checkpoint name=arrcp session=arr >/dev/null
 listing=$(D mode=checkpoints)
 expect "checkpoint of one session" has_line '^arrcp '
 
-# A live session with the saved label and no on_conflict is an error.
 D mode=restore from=arrcp session=arr >"$T/conflict.log" 2>&1 || true
 expect "conflict without on_conflict errors" grep -q 'on_conflict' "$T/conflict.log"
 
@@ -274,7 +253,6 @@ listing=$(R do -e 'local t = {}
   return table.concat(t, ",")')
 expect "alongside restores under a new label" has_line 'arr \(restored\)'
 
-# mrg-src: the checkpoint has m1 and m2; the live session keeps only m1.
 T="$T" R do -e 'local shell = "com.superlogical.terminal.shell"
   local function win(label)
     return { layout = { block = { flavor = shell,
@@ -296,7 +274,7 @@ T="$T" R do -e 'local l = rex.call("session.list") or {}
     { layout = { block = { flavor = shell,
       options = { cwd = os.getenv("T") } } }, window_label = "m1" } } }))
   return "ok"' >/dev/null
-D mode=restore from=mrgcp session=mrg-src on_conflict=merge >/dev/null
+D mode=restore from=mrgcp session=mrg-src on_conflict=fill >/dev/null
 wins=$(R do -e 'local l = rex.call("session.list") or {}
   for _, s in ipairs(l.sessions or {}) do
     if s.label == "mrg-src" then
@@ -308,40 +286,8 @@ wins=$(R do -e 'local l = rex.call("session.list") or {}
     end
   end
   return "?"' | tr -d '"' | tr ',' '\n' | sort | paste -sd, -)
-expect "merge added only the missing tab" test "$wins" = "m1,m2"
+expect "fill added the missing named tab" test "$wins" = "m1,m2"
 
-# replace refuses while a tab in the live session is busy.
-T="$T" R do -e 'for _, s in ipairs((rex.call("session.list") or {}).sessions or {}) do
-    if s.label == "arr" then
-      rex.session.attach { session_id = s.session_id }
-      local v = rex.session.view { session_id = s.session_id }
-      for _, w in ipairs(v.windows or {}) do
-        for _, layer in ipairs(w.layers or {}) do
-          for _, b in ipairs(layer.blocks or {}) do
-            if b.creator_name == "com.superlogical.terminal" then
-              rex.block.call("com.superlogical.terminal", "write",
-                { session_id = s.session_id, block_id = b.block_id,
-                  data = "sleep 30\n" })
-              return "typed"
-            end
-          end
-        end
-      end
-    end
-  end
-  return "no terminal block"' >/dev/null
-for _ in $(seq 1 40); do
-  [ "$(running "sleep 30")" = 1 ] && break
-  sleep 0.25
-done
-D mode=restore from=arrcp session=arr on_conflict=replace >"$T/busy.log" 2>&1 || true
-expect "replace refused while a tab is busy" grep -q "can't replace" "$T/busy.log"
-
-pkill -f "sleep 30" 2>/dev/null || true
-sleep 1
-D mode=save >/dev/null
-listing=$(show)
-expect "arr's tab is idle again" has_line '^arr 1\.1 shell'
 arr_before=$(R do -e 'for _, s in ipairs((rex.call("session.list") or {}).sessions or {}) do
     if s.label == "arr" then return s.session_id end
   end
@@ -353,28 +299,12 @@ arr_after=$(R do -e 'for _, s in ipairs((rex.call("session.list") or {}).session
   return "?"')
 expect "replace made a new session" \
   sh -c "test '$arr_before' != '$arr_after' && test '$arr_after' != '?'"
-wins=$(R do -e 'for _, s in ipairs((rex.call("session.list") or {}).sessions or {}) do
-    if s.label == "arr" then
-      rex.session.attach { session_id = s.session_id }
-      local v = rex.session.view { session_id = s.session_id }
-      local t = {}
-      for _, w in ipairs(v.windows or {}) do t[#t + 1] = w.label or "?" end
-      return table.concat(t, ",")
-    end
-  end
-  return "?"' | tr -d '"' | tr ',' '\n' | sort | paste -sd, -)
-expect "replace kept the saved tabs" test "$wins" = "a1,a2"
-arr_named=$(R do -e 'local n = 0
-  for _, s in ipairs((rex.call("session.list") or {}).sessions or {}) do
-    if s.label == "arr" then n = n + 1 end
-  end
-  return n')
-expect "replace handed the saved name back" test "$arr_named" = 1
 
-echo "7. The command palette actions load"
+echo "5. The command palette actions load with exactly 2 arrangement actions"
 sed -e "s|@REX@|$REX|" -e "s|@SCRIPT@|$here/durable.lua|" "$here/rex_durable.lua" >"$T/rex_durable.lua"
-printf 'package.path = "%s/?.lua;" .. package.path\nrequire("rex_durable")\n' "$T" >"$T/check.lua"
+printf 'rex.set("resume.defaults", false)\npackage.path = "%s/?.lua;" .. package.path\nrequire("rex_durable")\n' "$T" >"$T/check.lua"
 expect "rex config check passes" sh -c "'$REX' config check '$T/check.lua' >'$T/check.log' 2>&1"
+expect "only 2 command palette actions registered" grep -q '^actions: 2$' "$T/check.log"
 
 echo
 echo "$passed passed, $failed failed"

@@ -1,47 +1,55 @@
 --[[
-rex-durable: keep the programs in your Rex tabs across server restarts and
-reboots.
+rex-durable: save and restore Rex arrangements, tab names, and commands across
+server restarts and reboots.
 
-Rex saves your sessions, tabs, and splits when its server stops, and brings
-them back when it starts again. The programs that were running in them don't
-come back: every tab returns as an empty shell. rex-durable remembers what was
-running in each tab and puts it back after a restart:
+Rex restores sessions, tabs, and splits when its server starts again, leaving
+each pane at an idle shell. rex-durable saves your sessions quietly in the
+background (and as named arrangements) and restores tab names and commands on
+demand without auto-running anything:
 
-  * fx, Claude Code, Codex, Devin, and Droid chats reopen on their own
-    conversation.
-  * Any other program is typed at the prompt but not run. You press Enter.
-  * Plain shells are left alone.
+  * fx, agy, Claude Code, Codex, Devin, and Droid chats are typed with their
+    conversation resume command so you can press Enter when ready.
+  * Any other program is typed at the prompt the same way.
+  * Plain shells are left alone, with their saved tab and pane names restored.
 
-Run it as a service with install.sh, or by hand:
+Run its background saver with install.sh, or run modes by hand:
 
-  rex do durable.lua --all                        watch, save, and restore
+  rex do durable.lua --all                        watch and save in background
   rex do durable.lua mode=status                  what is saved
   rex do durable.lua mode=save                    save now
-  rex do durable.lua mode=reopen [dry_run=true]   reopen programs in their tabs
+  rex do durable.lua mode=reopen [dry_run=true]   type saved commands into tabs
   rex do durable.lua mode=checkpoint [name=NAME] [session=SESSION]
                                                  pin a copy of the latest save
-  rex do durable.lua mode=checkpoints [json=true] list pinned checkpoints
+  rex do durable.lua mode=checkpoints [json=true] [snapshots=true]
+                                                 list saved arrangements
   rex do durable.lua mode=restore [from=NAME] [session=SESSION]
-                    [on_conflict=replace|alongside|merge]
-                                                 restore a pinned checkpoint
+                    [on_conflict=fill|replace|alongside|merge]
+                                                 restore a saved arrangement
   rex do durable.lua mode=rebuild [from=NAME]     rebuild saved sessions
   rex do durable.lua mode=version
 
-https://github.com/fazxes/rex-durable (MIT License)
+https://github.com/kumamaki/rex-durable (MIT License)
 ]]
 
 local M = {}
-M.VERSION = "0.1.0"
+M.VERSION = "0.2.0"
 
 local TERMINAL = "com.superlogical.terminal"
 local SHELL_FLAVOR = "com.superlogical.terminal.shell"
-local SAVE_EVERY = 30         -- seconds between saves while watching
-local SAVE_AFTER_CHANGE = 5   -- seconds to wait after a change before saving
-local KEEP_SNAPSHOTS = 10     -- saves kept, one per server instance
-local MAX_AGE_DAYS = 30       -- older saves are never restored on their own
-local TYPE_DELAY = 0.4        -- seconds between reopened programs
-local SETTLE_TRIES = 10       -- tries while restored tabs finish starting their shells
-local SETTLE_WAIT = 3         -- seconds between those tries
+local SAVE_EVERY = 300          -- seconds between background saves while watching
+local SAVE_AFTER_CHANGE = 30    -- seconds to debounce after layout/process changes
+local KEEP_PER_SERVER = 10      -- distinct snapshots kept per server instance
+local KEEP_SERVERS = 5          -- server instances kept
+local PALETTE_PREV_SNAPSHOTS = 5
+local PALETTE_CURR_SNAPSHOTS = 3
+local SCROLLBACK_LINES = 150    -- tail lines saved per pane
+local SCROLLBACK_MAX_BYTES = 32768
+local SCROLLBACK_READ_BYTES = 98304
+local FRESH_PANE_MAX_LINES = 10
+local RESTORE_BANNER = "─── restored from "
+local TYPE_DELAY = 0.4          -- seconds between typed commands
+local SETTLE_TRIES = 10         -- tries while restored tabs finish starting their shells
+local SETTLE_WAIT = 3           -- seconds between those tries
 
 local SHELLS = {
   bash = true, csh = true, dash = true, elvish = true, fish = true, ksh = true,
@@ -152,7 +160,7 @@ local STATE_DIR = args.state_dir
   or ((os.getenv("XDG_STATE_HOME") or (HOME .. "/.local/state")) .. "/rex-durable")
 local SNAP_DIR = STATE_DIR .. "/snapshots"
 local CHECKPOINT_DIR = STATE_DIR .. "/checkpoints"
-local STATE_FILE = STATE_DIR .. "/state.json"
+local SCROLLBACK_DIR = STATE_DIR .. "/scrollback"
 M.STATE_DIR = STATE_DIR
 
 local function notify(message)
@@ -406,12 +414,50 @@ local function named(app)
   end
 end
 
--- droid's subcommands that aren't chats.
+-- Subcommands that run a utility or server rather than an interactive chat.
 local DROID_COMMANDS = {
   analytics = true, computer = true, daemon = true, doctor = true, exec = true,
   find = true, help = true, loop = true, mcp = true, plugin = true,
   search = true, update = true,
 }
+
+local AGY_COMMANDS = {
+  acp = true, agent = true, agents = true, changelog = true,
+  conversations = true, help = true, install = true, login = true,
+  logout = true, mcp = true, ["mic-serve"] = true, models = true,
+  plugin = true, plugins = true,
+}
+
+local CLAUDE_COMMANDS = {
+  agents = true, attach = true, auth = true, doctor = true, install = true,
+  mcp = true, plugin = true, plugins = true, ultrareview = true, update = true,
+}
+
+-- One-shot print flags (-p, --print, --prompt) have no interactive chat to resume.
+local function has_print_flag(argv)
+  for i = 2, #list(argv) do
+    local a = argv[i]
+    if a == "--" then return false end
+    if a == "-p" or a == "--print" or a == "--prompt"
+      or a:match("^%-%-print=") or a:match("^%-%-prompt=") then
+      return true
+    end
+  end
+  return false
+end
+
+-- Extract the latest root conversation UUID from an open agy CLI log.
+-- Subagents open brain/<uuid> folders too, whereas "Streaming conversation"
+-- only logs the root interactive conversation (including mid-session switches).
+local function agy_conversation_from_log(path)
+  local text = read_file(path)
+  if not text then return nil end
+  local last
+  for id in text:gmatch("Streaming conversation (" .. UUID .. ")") do last = id end
+  if last then return last end
+  for id in text:gmatch("Created conversation (" .. UUID .. ")") do last = id end
+  return last
+end
 
 -- The chat programs rex-durable knows, in the order a pane's processes are
 -- tried. Each entry recognizes its program, finds the conversation it is on,
@@ -420,6 +466,63 @@ local DROID_COMMANDS = {
 -- internal relaunch flag, is dropped. session_file_held marks the agents that
 -- keep the session's file open, so a held file means the chat is running.
 M.AGENTS = {
+  {
+    app = "agy",
+    matches = function(name, argv)
+      argv = list(argv)
+      if not is_app("agy", name, argv) then return false end
+      if AGY_COMMANDS[argv[2]] or has_print_flag(argv) then return false end
+      return true
+    end,
+    -- agy holds ~/.gemini/antigravity-cli/log/cli-<time>.log open for the
+    -- lifetime of the process, and opens ~/.gemini/antigravity-cli/brain/<id>.
+    session_from_files = function(files, home)
+      local base = (home or HOME) .. "/.gemini/antigravity-cli/"
+      for _, f in ipairs(list(files)) do
+        local log_rel = under(f, base .. "log/")
+        if log_rel and log_rel:match("^cli%-.*%.log$") then
+          local id = agy_conversation_from_log(f)
+          if id then return id, f end
+        end
+      end
+      for _, f in ipairs(list(files)) do
+        local brain_rel = under(f, base .. "brain/")
+        if brain_rel then
+          local id = brain_rel:match("^(" .. UUID .. ")$")
+            or brain_rel:match("^(" .. UUID .. ")/")
+          if id then return id, base .. "brain/" .. id end
+        end
+      end
+    end,
+    -- `agy --conversation <id>`, `agy --resume <id>`, or `agy -r <id>`.
+    session_from_argv = function(argv)
+      argv = list(argv)
+      for i = 1, #argv - 1 do
+        local a, b = argv[i], argv[i + 1]
+        if (a == "--conversation" or a == "--resume" or a == "-r")
+          and b:match("^" .. UUID .. "$") then return b end
+      end
+      for _, a in ipairs(argv) do
+        local id = a:match("^%-%-conversation=(" .. UUID .. ")$")
+          or a:match("^%-%-resume=(" .. UUID .. ")$")
+        if id then return id end
+      end
+    end,
+    values = { ["--add-dir"] = true, ["--agent"] = true, ["--effort"] = true,
+               ["--mode"] = true, ["--model"] = true, ["--project"] = true,
+               ["--settings"] = true },
+    switches = { ["--dangerously-skip-permissions"] = true,
+                 ["--remote-agent"] = true, ["--remote-control"] = true,
+                 ["--sandbox"] = true },
+    session_file_held = true,
+    resume = function(id, kept)
+      local out = {}
+      for _, word in ipairs(kept) do out[#out + 1] = word end
+      out[#out + 1] = "--resume"
+      out[#out + 1] = id
+      return out
+    end,
+  },
   {
     app = "fx",
     matches = named("fx"),
@@ -469,7 +572,12 @@ M.AGENTS = {
   },
   {
     app = "claude",
-    matches = function(name, argv) return is_app("claude", name, argv) end,
+    matches = function(name, argv)
+      argv = list(argv)
+      if not is_app("claude", name, argv) then return false end
+      if CLAUDE_COMMANDS[argv[2]] or has_print_flag(argv) then return false end
+      return true
+    end,
     -- Claude Code writes ~/.claude/projects/<folder>/<id>.jsonl.
     session_from_files = function(files, home)
       for _, f in ipairs(list(files)) do
@@ -499,7 +607,8 @@ M.AGENTS = {
     id_from_file = function(path) return path:match("/(" .. UUID .. ")%.jsonl$") end,
     values = { ["--model"] = true, ["--permission-mode"] = true, ["--add-dir"] = true,
                ["--settings"] = true, ["--agent"] = true },
-    switches = { ["--dangerously-skip-permissions"] = true },
+    switches = { ["--dangerously-skip-permissions"] = true,
+                 ["--allow-dangerously-skip-permissions"] = true },
     resume = function(id, kept)
       local out = {}
       for _, word in ipairs(kept) do out[#out + 1] = word end
@@ -660,7 +769,17 @@ local function agent_candidates(proc, info)
   return out
 end
 
-local function chat_in(p, info)
+local function session_from_resume_records(agent, records)
+  if not agent.session_from_argv then return nil end
+  for _, rec in ipairs(list(records)) do
+    if basename(rec.program) == agent.app and type(rec.command) == "table" then
+      local id = agent.session_from_argv(rec.command)
+      if id then return id end
+    end
+  end
+end
+
+local function chat_in(p, info, resume_records)
   local argv = argv_of(p.pid, info.ps[p.pid])
   local name = p.name or argv[1]
   for _, agent in ipairs(M.AGENTS) do
@@ -670,6 +789,7 @@ local function chat_in(p, info)
         id, file, store = agent.session_from_files(files_of(p, info), HOME)
       end
       if not id and agent.session_from_argv then id = agent.session_from_argv(argv) end
+      if not id then id = session_from_resume_records(agent, resume_records) end
       return { kind = "chat", app = agent.app, id = id, session_file = file,
                store = store, argv = argv, pid = p.pid }
     end
@@ -699,7 +819,7 @@ function M.describe(proc, info)
   local inner = {}
   for i = 1, is_shell(outer) and #chain - 1 or #chain do inner[i] = chain[i] end
   for _, p in ipairs(agent_candidates(proc, info)) do
-    local chat = chat_in(p, info)
+    local chat = chat_in(p, info, proc.resume_records)
     if chat then
       chat.cwd = p.cwd or outer.cwd or home
       return chat
@@ -707,8 +827,14 @@ function M.describe(proc, info)
   end
   if #inner == 0 then return { kind = "shell", cwd = outer.cwd or home } end
   local top = inner[#inner]
-  return { kind = "program", cwd = top.cwd or outer.cwd or home,
-           argv = unwrap_launcher(argv_of(top.pid, info.ps[top.pid])) }
+  local argv = unwrap_launcher(argv_of(top.pid, info.ps[top.pid]))
+  -- Skip one-shot non-interactive agent runs (`claude -p ...`, `agy -p ...`)
+  -- so long inline prompts are never dumped back onto a restored shell prompt.
+  if (is_app("claude", top.name, argv) or is_app("agy", top.name, argv))
+    and has_print_flag(argv) then
+    return { kind = "shell", cwd = top.cwd or outer.cwd or home }
+  end
+  return { kind = "program", cwd = top.cwd or outer.cwd or home, argv = argv }
 end
 
 -- A chat that keeps no session file open and named none on its command line:
@@ -761,11 +887,25 @@ function M.panes(node, out)
   return out
 end
 
-local function convert(node, procs, info, pending)
+function M.custom_window_label(label, window_id)
+  if not label or label == "" then return nil end
+  local short = label:match("^Window (%x%x%x%x%x%x%x%x)$")
+  if short and tostring(window_id or ""):sub(-8) == short then return nil end
+  return label
+end
+
+function M.custom_block_label(label, block_id)
+  if not label or label == "" or label == "shell" then return nil end
+  local short = label:match("^Block (%x%x%x%x%x%x%x%x)$")
+  if short and tostring(block_id or ""):sub(-8) == short then return nil end
+  return label
+end
+
+local function convert(node, procs, block_labels, scrollbacks, info, pending, keep_pid)
   if type(node) ~= "table" then return nil end
   if node.split then
-    local before = convert(node.split.before, procs, info, pending)
-    local after = convert(node.split.after, procs, info, pending)
+    local before = convert(node.split.before, procs, block_labels, scrollbacks, info, pending, keep_pid)
+    local after = convert(node.split.after, procs, block_labels, scrollbacks, info, pending, keep_pid)
     if not before or not after then return before or after end
     return { split = { direction = node.split.direction, ratio = node.split.ratio or 0.5,
                        before = before, after = after } }
@@ -774,12 +914,164 @@ local function convert(node, procs, info, pending)
   if not proc then return nil end
   local pane = M.describe(proc, info)
   pane.block_id = node.block_id
+  pane.label = block_labels and block_labels[node.block_id] or nil
   pane.focused = node.focused and true or false
+  if scrollbacks and scrollbacks[node.block_id] then
+    pane._scrollback_vt = scrollbacks[node.block_id]
+  end
+  if keep_pid and proc.foreground and proc.foreground.pid then
+    pane._pid = proc.foreground.pid
+  end
   if pane.kind == "chat" and not pane.id then pending[#pending + 1] = pane end
   return { pane = pane }
 end
 
-local function collect()
+---------------------------------------------------------------------------
+-- Scrollback: capture styled tail of primary-screen panes, stored by hash
+
+-- Two independent 32-bit polynomial hashes with exact IEEE-754 double math
+-- (< 2^53) plus byte length; fast in Lua 5.1 with no external process forks.
+function M.hash_bytes(text)
+  local h1, h2 = 2166136261, 1469598103
+  for i = 1, #text do
+    local b = text:byte(i)
+    h1 = (h1 * 65521 + b) % 4294967291
+    h2 = (h2 * 65519 + b + i) % 4294967279
+  end
+  return string.format("%08x%08x-%x", h1, h2, #text)
+end
+
+local function plain_text(line)
+  return (line:gsub("\27%[[0-9:;]*m", ""))
+end
+
+-- Sanitize VT output so only SGR color/style escapes survive, trim trailing
+-- blank lines, and keep the tail within max_lines and max_bytes.
+function M.prepare_scrollback(vt, max_lines, max_bytes)
+  if type(vt) ~= "string" or vt == "" then return nil end
+  max_lines = max_lines or SCROLLBACK_LINES
+  max_bytes = max_bytes or SCROLLBACK_MAX_BYTES
+  vt = vt:gsub("\r\n", "\n"):gsub("\r", "")
+  -- Strip OSC (BEL or ST terminated) and DCS/APC/PM/SOS string sequences.
+  vt = vt:gsub("\27%][^\7\27]*\7", "")
+  vt = vt:gsub("\27%][^\27]*\27\\", "")
+  vt = vt:gsub("\27[PX^_][^\27]*\27\\", "")
+  -- Keep only SGR CSI sequences (ending in 'm' with numeric/colon/semicolon params).
+  vt = vt:gsub("\27%[([0-9:;<=>%?]*[ -/]*[@-~])", function(body)
+    if body:match("^[0-9:;]*m$") then return "\27[" .. body end
+    return ""
+  end)
+  -- Strip any remaining non-CSI ESC sequences and unsafe C0 control bytes.
+  vt = vt:gsub("\27[%(%)%*%+].", "")
+  vt = vt:gsub("\27[^%[]", "")
+  vt = vt:gsub("\27$", "")
+  vt = vt:gsub("[%z\1-\8\11\12\14-\26\28-\31]", "")
+
+  local raw_lines = {}
+  local pos = 1
+  while true do
+    local nl = vt:find("\n", pos, true)
+    if not nl then
+      raw_lines[#raw_lines + 1] = vt:sub(pos)
+      break
+    end
+    raw_lines[#raw_lines + 1] = vt:sub(pos, nl - 1)
+    pos = nl + 1
+  end
+  for i = 1, #raw_lines do
+    local line = raw_lines[i]:gsub("[ \t]+$", "")
+    line = line:gsub("[ \t]+(\27%[0?m)$", "%1")
+    raw_lines[i] = line
+  end
+  while #raw_lines > 0 and plain_text(raw_lines[#raw_lines]):match("^%s*$") do
+    raw_lines[#raw_lines] = nil
+  end
+  if #raw_lines == 0 then return nil end
+  local first_nonblank = 1
+  while first_nonblank <= #raw_lines and plain_text(raw_lines[first_nonblank]):match("^%s*$") do
+    first_nonblank = first_nonblank + 1
+  end
+  local min_start = math.max(first_nonblank, #raw_lines - max_lines + 1)
+  local suffix = raw_lines[#raw_lines]:sub(-4) == "\27[0m" and "" or "\27[0m"
+  local budget = max_bytes - #suffix
+  local used = 0
+  local start = #raw_lines + 1
+  for i = #raw_lines, min_start, -1 do
+    local extra = #raw_lines[i] + (i < #raw_lines and 2 or 0)
+    if used + extra > budget then break end
+    used = used + extra
+    start = i
+  end
+  if start > #raw_lines then
+    -- Even the single last line exceeded max_bytes; keep its plain-text tail on a UTF-8 boundary.
+    local tail = plain_text(raw_lines[#raw_lines])
+    if #tail > budget then
+      tail = tail:sub(#tail - budget + 1)
+      local cut = 1
+      while cut <= #tail do
+        local b = tail:byte(cut)
+        if b < 128 or b >= 192 then break end
+        cut = cut + 1
+      end
+      tail = tail:sub(cut)
+    end
+    return tail .. suffix
+  end
+  return table.concat(raw_lines, "\r\n", start, #raw_lines) .. suffix
+end
+
+local function capture_pane_scrollback(session_id, block_id)
+  local target = { session_id = session_id, block_id = block_id }
+  local modes = rex.block.call(TERMINAL, "modes", target)
+  if modes and modes.screen == "alternate" then return nil end
+  local res = rex.block.call(TERMINAL, "format", {
+    session_id = session_id, block_id = block_id,
+    format = "vt", trim = true, max_bytes = SCROLLBACK_READ_BYTES,
+  })
+  if not res or type(res.content) ~= "string" or res.content == "" then return nil end
+  local content = res.content
+  if res.id and res.total and res.total > SCROLLBACK_READ_BYTES then
+    local offset = res.total - SCROLLBACK_READ_BYTES
+    local tail = rex.block.call(TERMINAL, "blob_read", {
+      session_id = session_id, block_id = block_id,
+      id = res.id, offset = offset, max_bytes = SCROLLBACK_READ_BYTES,
+    })
+    if tail and type(tail.content) == "string" and tail.content ~= "" then
+      content = tail.content:match("^[^\n]*\n(.*)$") or tail.content
+    end
+  end
+  return M.prepare_scrollback(content, SCROLLBACK_LINES, SCROLLBACK_MAX_BYTES)
+end
+
+local function scrollback_path(hash)
+  if type(hash) ~= "string" or hash == "" or not hash:match("^[%w_%-]+$") then return nil end
+  return SCROLLBACK_DIR .. "/" .. hash .. ".vt"
+end
+
+local function persist_scrollback(snap)
+  for _, s in ipairs(list(snap.sessions)) do
+    for _, w in ipairs(list(s.windows)) do
+      for _, p in ipairs(M.panes(w.layout)) do
+        if p._scrollback_vt then
+          local hash = M.hash_bytes(p._scrollback_vt)
+          local path = scrollback_path(hash)
+          if path and not file_exists(path) then write_file(path, p._scrollback_vt) end
+          p.scrollback = hash
+          p._scrollback_vt = nil
+        end
+      end
+    end
+  end
+end
+
+local function read_scrollback(hash)
+  local path = scrollback_path(hash)
+  if not path then return nil end
+  return read_file(path)
+end
+
+local function collect(opts)
+  opts = opts or {}
   local status = assert(rex.call("server.status"))
   local listing = rex.call("session.list") or {}
   local raw, pids, seen_pids = {}, {}, {}
@@ -790,15 +1082,22 @@ local function collect()
   for _, s in ipairs(list(listing.sessions)) do
     rex.session.attach{ session_id = s.session_id }
     local view, err = rex.session.view{ session_id = s.session_id }
-    local entry = { id = s.session_id, label = s.label, view = view, procs = {} }
+    local entry = { id = s.session_id, label = s.label, view = view,
+                    procs = {}, block_labels = {}, scrollbacks = {} }
     if not view then log("couldn't read session " .. tostring(s.label) .. ": " .. tostring(err)) end
     for _, w in ipairs(list(view and view.windows)) do
       for _, layer in ipairs(list(w.layers)) do
         for _, b in ipairs(list(layer.blocks)) do
           if b.creator_name == TERMINAL then
-            local proc = rex.block.call(TERMINAL, "process",
-              { session_id = s.session_id, block_id = b.block_id }) or {}
+            local target = { session_id = s.session_id, block_id = b.block_id }
+            local proc = rex.block.call(TERMINAL, "process", target) or {}
+            local resume = rex.block.call(TERMINAL, "program_resume_records", target)
+            proc.resume_records = resume and resume.records or nil
             entry.procs[b.block_id] = proc
+            entry.block_labels[b.block_id] = M.custom_block_label(b.label, b.block_id)
+            if opts.scrollback then
+              entry.scrollbacks[b.block_id] = capture_pane_scrollback(s.session_id, b.block_id)
+            end
             for _, p in ipairs(M.chain_of(proc)) do add_pid(p.pid) end
             if proc.foreground and proc.foreground.pid then
               foregrounds[#foregrounds + 1] = proc.foreground.pid
@@ -827,11 +1126,10 @@ local function collect()
         for _, layer in ipairs(list(w.layers)) do
           if layer.kind == "tiled" then tiled = layer break end
         end
-        local layout = tiled and convert(tiled.layout, entry.procs, info, pending)
+        local layout = tiled and convert(tiled.layout, entry.procs, entry.block_labels,
+          entry.scrollbacks, info, pending, opts.keep_pid)
         if layout then
-          local label = w.label
-          local short = label and label:match("^Window (%x%x%x%x%x%x%x%x)$")
-          if short and tostring(w.window_id):sub(-8) == short then label = nil end
+          local label = M.custom_window_label(w.label, w.window_id)
           windows[#windows + 1] = { window_id = w.window_id, label = label,
                                     active = w.window_id == entry.view.active_window_id,
                                     layout = layout }
@@ -857,9 +1155,107 @@ M.collect = collect
 ---------------------------------------------------------------------------
 -- Saves
 
-local function ensure_dirs() run({ "mkdir", "-p", SNAP_DIR, CHECKPOINT_DIR }) end
+local function ensure_dirs()
+  run({ "mkdir", "-p", SNAP_DIR, CHECKPOINT_DIR, SCROLLBACK_DIR })
+  run({ "chmod", "700", SCROLLBACK_DIR })
+end
 
-local function snapshot_path(instance) return SNAP_DIR .. "/" .. instance .. ".json" end
+local function compact_stamp(iso)
+  return tostring(iso or now_iso()):gsub("[^%w]", "")
+end
+
+local function snapshot_stem(instance, saved_at)
+  local safe = tostring(instance or "server"):gsub("[^%w%._%-]", "-")
+  if saved_at then return safe .. "--" .. compact_stamp(saved_at) end
+  return safe
+end
+
+local function snapshot_path(stem) return SNAP_DIR .. "/" .. stem .. ".json" end
+
+local function unique_snapshot_path(instance, saved_at, avoid_path)
+  local base = snapshot_stem(instance, saved_at)
+  local path = snapshot_path(base)
+  local n = 1
+  while path == avoid_path or file_exists(path) do
+    path = snapshot_path(base .. "-" .. n)
+    n = n + 1
+  end
+  return path
+end
+
+local function layout_fingerprint(node)
+  if type(node) ~= "table" then return "" end
+  if node.split then
+    return "S:" .. tostring(node.split.direction or "") .. ":"
+      .. string.format("%.4f", tonumber(node.split.ratio) or 0.5) .. "("
+      .. layout_fingerprint(node.split.before) .. "|"
+      .. layout_fingerprint(node.split.after) .. ")"
+  end
+  local p = node.pane or {}
+  return table.concat({
+    tostring(p.block_id or ""),
+    tostring(p.label or ""),
+    tostring(p.kind or ""),
+    tostring(p.app or ""),
+    tostring(p.id or ""),
+    tostring(p.store or ""),
+    M.join(list(p.argv)),
+    tostring(p.cwd or ""),
+    p.focused and "1" or "0",
+  }, "\31")
+end
+
+-- Structural fingerprint of sessions, tabs, labels, and running commands.
+-- Excludes saved_at and scrollback so unchanged layouts refresh in place
+-- while closing/starting a chat or program creates a new history entry.
+function M.snapshot_fingerprint(snap)
+  local sessions = {}
+  for _, s in ipairs(list(snap and snap.sessions)) do
+    local windows = {}
+    for _, w in ipairs(list(s.windows)) do
+      windows[#windows + 1] = table.concat({
+        tostring(w.window_id or ""),
+        tostring(w.label or ""),
+        w.active and "1" or "0",
+        layout_fingerprint(w.layout),
+      }, "\30")
+    end
+    sessions[#sessions + 1] = table.concat({
+      tostring(s.session_id or ""),
+      tostring(s.label or ""),
+      table.concat(windows, "\29"),
+    }, "\28")
+  end
+  return M.hash_bytes(table.concat(sessions, "\27"))
+end
+
+-- Keep up to keep_per_server newest distinct snapshots per server instance,
+-- across the keep_servers most recently saved servers.
+function M.select_pruned_snapshots(snapshots, keep_per_server, keep_servers)
+  keep_per_server = keep_per_server or KEEP_PER_SERVER
+  keep_servers = keep_servers or KEEP_SERVERS
+  local keep, drop, per_server = {}, {}, {}
+  local server_count = 0
+  for _, snap in ipairs(snapshots) do
+    local id = tostring((snap.server and snap.server.instance_id) or "")
+    local count = per_server[id]
+    if count == nil then
+      if server_count < keep_servers then
+        server_count = server_count + 1
+        per_server[id] = 1
+        keep[#keep + 1] = snap
+      else
+        drop[#drop + 1] = snap
+      end
+    elseif count < keep_per_server then
+      per_server[id] = count + 1
+      keep[#keep + 1] = snap
+    else
+      drop[#drop + 1] = snap
+    end
+  end
+  return keep, drop
+end
 
 local function load_snapshots()
   local out = {}
@@ -867,19 +1263,55 @@ local function load_snapshots()
     local snap = read_json(path)
     if type(snap) == "table" and type(snap.server) == "table" and snap.saved_at then
       snap.path = path
+      snap.id = basename(path):gsub("%.json$", "")
       out[#out + 1] = snap
     end
   end
-  table.sort(out, function(a, b) return a.saved_at > b.saved_at end)
+  table.sort(out, function(a, b)
+    if a.saved_at ~= b.saved_at then return a.saved_at > b.saved_at end
+    return (a.path or "") > (b.path or "")
+  end)
   return out
+end
+
+local function gc_scrollback()
+  local referenced = {}
+  local function mark(snap)
+    for _, s in ipairs(list(snap and snap.sessions)) do
+      for _, w in ipairs(list(s.windows)) do
+        for _, p in ipairs(M.panes(w.layout)) do
+          if p.scrollback then referenced[p.scrollback] = true end
+        end
+      end
+    end
+  end
+  for _, snap in ipairs(load_snapshots()) do mark(snap) end
+  for _, path in ipairs(list_dir(CHECKPOINT_DIR, ".json")) do mark(read_json(path)) end
+  for _, path in ipairs(list_dir(SCROLLBACK_DIR, ".vt")) do
+    local hash = basename(path):gsub("%.vt$", "")
+    if not referenced[hash] then os.remove(path) end
+  end
 end
 
 local function save()
   ensure_dirs()
-  local snap = collect()
-  write_json(snapshot_path(snap.server.instance_id), snap)
-  local all = load_snapshots()
-  for i = KEEP_SNAPSHOTS + 1, #all do os.remove(all[i].path) end
+  local snap = collect({ scrollback = args.scrollback ~= false })
+  persist_scrollback(snap)
+  local instance = snap.server.instance_id
+  local latest_same
+  for _, existing in ipairs(load_snapshots()) do
+    if existing.server.instance_id == instance then latest_same = existing break end
+  end
+  local target_path
+  if latest_same and M.snapshot_fingerprint(latest_same) == M.snapshot_fingerprint(snap) then
+    target_path = latest_same.path
+  else
+    target_path = unique_snapshot_path(instance, snap.saved_at, latest_same and latest_same.path)
+  end
+  write_json(target_path, snap)
+  local _, drop = M.select_pruned_snapshots(load_snapshots(), KEEP_PER_SERVER, KEEP_SERVERS)
+  for _, old in ipairs(drop) do os.remove(old.path) end
+  gc_scrollback()
   return snap
 end
 
@@ -893,8 +1325,19 @@ local function previous_snapshot(instance)
   end
 end
 
+local SNAPSHOT_PREFIX = "@snapshot:"
+
 local function load_source(name)
   if name then
+    if name:sub(1, #SNAPSHOT_PREFIX) == SNAPSHOT_PREFIX then
+      local stem = name:sub(#SNAPSHOT_PREFIX + 1)
+      if stem == "" or stem:find("/", 1, true) or stem:find("..", 1, true) then
+        error("invalid snapshot id " .. tostring(stem), 0)
+      end
+      local snap = read_json(snapshot_path(stem))
+      if not snap then error("no snapshot " .. stem .. " in " .. SNAP_DIR, 0) end
+      return snap
+    end
     local snap = read_json(checkpoint_path(name))
     if not snap then error("no checkpoint named " .. name .. " in " .. CHECKPOINT_DIR, 0) end
     return snap
@@ -913,22 +1356,88 @@ local function select_sessions(snap, session)
   return matches
 end
 
--- The pinned checkpoints, newest first: name, when saved, and session labels.
-local function list_checkpoints()
-  local all = {}
+local function summarize_sessions(snap)
+  local sessions = {}
+  for _, s in ipairs(list(snap.sessions)) do
+    if not M.is_default_session(s) then
+      sessions[#sessions + 1] = { label = s.label, session_id = s.session_id }
+    end
+  end
+  return sessions
+end
+
+-- Convert a UTC ISO timestamp (YYYY-MM-DDTHH:MM:SSZ) to local "YYYY-MM-DD HH:MM".
+function M.format_local_time(iso)
+  if type(iso) ~= "string" then return tostring(iso or "") end
+  local y, mo, d, h, mi, s = iso:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)Z$")
+  if not y then return iso end
+  local now = os.time()
+  local utc_t = os.date("!*t", now)
+  local local_t = os.date("*t", now)
+  local utc_as_local = os.time({
+    year = utc_t.year, month = utc_t.month, day = utc_t.day,
+    hour = utc_t.hour, min = utc_t.min, sec = utc_t.sec,
+    isdst = local_t.isdst,
+  })
+  local tz_offset = os.difftime(now, utc_as_local)
+  local target = os.time({
+    year = tonumber(y), month = tonumber(mo), day = tonumber(d),
+    hour = tonumber(h), min = tonumber(mi), sec = tonumber(s),
+    isdst = local_t.isdst,
+  })
+  return os.date("%Y-%m-%d %H:%M", target + tz_offset)
+end
+
+-- Pinned checkpoints (newest first), optionally paired with recent distinct
+-- background snapshots so Restore Arrangement can recover pre-close chats too.
+local function list_checkpoints(include_snapshots, current_instance)
+  local pinned = {}
   for _, path in ipairs(list_dir(CHECKPOINT_DIR, ".json")) do
     local snap = read_json(path)
     if type(snap) == "table" and snap.saved_at then
-      local sessions = {}
-      for _, s in ipairs(list(snap.sessions)) do
-        sessions[#sessions + 1] = { label = s.label, session_id = s.session_id }
-      end
-      all[#all + 1] = { name = basename(path):gsub("%.json$", ""),
-                        saved_at = snap.saved_at, sessions = sessions }
+      local name = basename(path):gsub("%.json$", "")
+      pinned[#pinned + 1] = {
+        id = name, name = name, kind = "checkpoint",
+        saved_at = snap.saved_at, saved_local = M.format_local_time(snap.saved_at),
+        summary = (M.summary(snap)), sessions = summarize_sessions(snap),
+      }
     end
   end
-  table.sort(all, function(a, b) return a.saved_at > b.saved_at end)
-  return all
+  table.sort(pinned, function(a, b) return a.saved_at > b.saved_at end)
+  if not include_snapshots then return pinned end
+
+  local out, current_snaps = {}, {}
+  local prev_instance
+  for _, snap in ipairs(load_snapshots()) do
+    local sessions = summarize_sessions(snap)
+    if #sessions > 0 then
+      local instance = tostring(snap.server.instance_id or "")
+      local is_current = current_instance ~= nil and instance == current_instance
+      local entry = {
+        id = SNAPSHOT_PREFIX .. (snap.id or instance),
+        name = is_current and "Auto-save (current server)" or "Auto-save (previous server)",
+        kind = "snapshot",
+        previous = not is_current,
+        saved_at = snap.saved_at,
+        saved_local = M.format_local_time(snap.saved_at),
+        summary = (M.summary(snap)),
+        sessions = sessions,
+      }
+      if is_current then
+        if #current_snaps < PALETTE_CURR_SNAPSHOTS then
+          current_snaps[#current_snaps + 1] = entry
+        end
+      else
+        if not prev_instance then prev_instance = instance end
+        if instance == prev_instance and #out < PALETTE_PREV_SNAPSHOTS then
+          out[#out + 1] = entry
+        end
+      end
+    end
+  end
+  for _, c in ipairs(pinned) do out[#out + 1] = c end
+  for _, c in ipairs(current_snaps) do out[#out + 1] = c end
+  return out
 end
 
 -- One idle shell in the home folder: what Rex opens by default.
@@ -1033,8 +1542,10 @@ function M.resume_argv(pane, accepts)
   return argv
 end
 
+-- Commands are always typed without a trailing newline so nothing executes
+-- until the user presses Enter.
 local function command_for(pane)
-  if pane.kind == "chat" then return M.join(M.resume_argv(pane)) .. "\n" end
+  if pane.kind == "chat" then return M.join(M.resume_argv(pane)) end
   if pane.kind == "program" and #list(pane.argv) > 0 then return M.join(pane.argv) end
 end
 
@@ -1074,22 +1585,28 @@ end
 ---------------------------------------------------------------------------
 -- Reopening programs in the tabs Rex restored
 
--- Rex keeps session and block IDs when it restores its own sessions, so a
--- saved tab is found by its block ID first, then by session and position.
+-- Rex keeps session, window, and block IDs when it restores its own sessions,
+-- so saved tabs and panes match by ID first, then by label or position.
 function M.plan_reopen(saved, live, open, opts)
   opts = opts or {}
-  local writes, notes, busy = {}, {}, 0
+  local writes, notes, relabels, matched_windows, scrollbacks, busy = {}, {}, {}, {}, {}, 0
   local skip = opts.skip_blocks or {}
-  local by_id, by_label, by_block = {}, {}, {}
+  local skip_scrollback = opts.skip_scrollback or {}
+  local by_id, by_label, by_block, taken_labels = {}, {}, {}, {}
   for _, s in ipairs(list(live.sessions)) do
     by_id[s.session_id] = s
+    if s.label then taken_labels[s.label] = s.session_id end
     by_label[s.label or ""] = by_label[s.label or ""] or {}
     table.insert(by_label[s.label or ""], s)
-    for _, w in ipairs(list(s.windows)) do
-      for _, p in ipairs(M.panes(w.layout)) do by_block[p.block_id] = { pane = p, session = s } end
+    for _, lw in ipairs(list(s.windows)) do
+      for _, p in ipairs(M.panes(lw.layout)) do
+        if p.block_id then
+          by_block[p.block_id] = { pane = p, window = lw, session = s }
+        end
+      end
     end
   end
-  local used, claimed = {}, {}
+  local used, claimed, claimed_scrollback = {}, {}, {}
   for _, s in ipairs(list(saved.sessions)) do
     local target = by_id[s.session_id]
     if not target then
@@ -1097,23 +1614,75 @@ function M.plan_reopen(saved, live, open, opts)
         if not used[candidate.session_id] then target = candidate break end
       end
     end
-    if target then used[target.session_id] = true end
+    if target then
+      used[target.session_id] = true
+      if opts.restore_labels ~= false and s.label and target.label ~= s.label
+        and (not taken_labels[s.label] or taken_labels[s.label] == target.session_id) then
+        relabels[#relabels + 1] = { kind = "session", session_id = target.session_id, label = s.label }
+      end
+    end
+
+    local live_windows = target and list(target.windows) or {}
+    local win_by_id, used_win = {}, {}
+    for _, lw in ipairs(live_windows) do
+      if lw.window_id then win_by_id[lw.window_id] = lw end
+    end
+
     for wi, w in ipairs(list(s.windows)) do
       local want = M.panes(w.layout)
+      local tw = w.window_id and win_by_id[w.window_id]
+      if not tw and target then
+        for _, p in ipairs(want) do
+          local hit = p.block_id and by_block[p.block_id]
+          if hit and hit.session.session_id == target.session_id and not used_win[hit.window] then
+            tw = hit.window
+            break
+          end
+        end
+      end
+      if not tw and w.label then
+        for _, lw in ipairs(live_windows) do
+          if not used_win[lw] and lw.label == w.label then tw = lw break end
+        end
+      end
+      if not tw and #live_windows == #list(s.windows) and not used_win[live_windows[wi]] then
+        tw = live_windows[wi]
+      end
+      if tw then
+        used_win[tw] = true
+        matched_windows[w] = true
+        if opts.restore_labels ~= false and tw.window_id and w.label and tw.label ~= w.label then
+          relabels[#relabels + 1] = { kind = "window", session_id = target.session_id,
+                                      window_id = tw.window_id, label = w.label }
+        end
+      end
+
       local have_list
-      local tw = target and list(target.windows)[wi]
-      if tw and #list(target.windows) == #list(s.windows) then
+      if tw then
         have_list = M.panes(tw.layout)
         if #have_list ~= #want then have_list = nil end
       end
       for pi, p in ipairs(want) do
         local where = string.format("%s tab %d", s.label or "session", wi)
         if #want > 1 then where = where .. string.format(" pane %d", pi) end
+        local hit = p.block_id and by_block[p.block_id]
+        local have, session_id = hit and hit.pane, hit and hit.session.session_id
+        if not have and have_list then have, session_id = have_list[pi], target.session_id end
+        if opts.restore_labels ~= false and have and have.block_id and p.label and have.label ~= p.label then
+          relabels[#relabels + 1] = { kind = "block", session_id = session_id,
+                                      block_id = have.block_id, label = p.label }
+        end
+        if opts.scrollback ~= false and have and have.block_id and have.kind == "shell"
+          and p.scrollback and not skip_scrollback[have.block_id]
+          and not claimed_scrollback[have.block_id] then
+          claimed_scrollback[have.block_id] = true
+          scrollbacks[#scrollbacks + 1] = {
+            session_id = session_id, block_id = have.block_id,
+            pid = have._pid, hash = p.scrollback, where = where,
+          }
+        end
         local command = command_for(p)
         if command and (p.kind == "chat" or opts.programs ~= false) then
-          local hit = by_block[p.block_id]
-          local have, session_id = hit and hit.pane, hit and hit.session.session_id
-          if not have and have_list then have, session_id = have_list[pi], target.session_id end
           local key = p.kind == "chat" and (p.app .. ":" .. p.id)
           if not have then
             notes[#notes + 1] = where .. ": no matching tab"
@@ -1141,7 +1710,105 @@ function M.plan_reopen(saved, live, open, opts)
       end
     end
   end
-  return writes, notes, busy
+  return writes, notes, busy, relabels, matched_windows, scrollbacks
+end
+
+function M.parse_ttys(text)
+  local out = {}
+  for _, line in ipairs(lines(text)) do
+    local pid, tty = line:match("^%s*(%d+)%s+(%S+)%s*$")
+    if pid and tty ~= "?" and tty ~= "??" then
+      out[tonumber(pid)] = tty:sub(1, 5) == "/dev/" and tty or ("/dev/" .. tty)
+    end
+  end
+  return out
+end
+
+local function tty_map(pids)
+  if #pids == 0 then return {} end
+  return M.parse_ttys(stdout_of({ "ps", "-o", "pid=,tty=", "-p", table.concat(pids, ",") }))
+end
+
+local function is_fresh_pane(session_id, block_id)
+  local target = { session_id = session_id, block_id = block_id }
+  local modes = rex.block.call(TERMINAL, "modes", target)
+  if modes and modes.screen == "alternate" then return false end
+  local res = rex.block.call(TERMINAL, "format", {
+    session_id = session_id, block_id = block_id,
+    format = "text", trim = true, max_bytes = 8192,
+  })
+  if not res or res.id then return false end
+  local content = res.content or ""
+  if content:find(RESTORE_BANNER, 1, true) then return false end
+  local non_empty = 0
+  for _, line in ipairs(lines(content)) do
+    if not line:match("^%s*$") then non_empty = non_empty + 1 end
+  end
+  return non_empty <= FRESH_PANE_MAX_LINES
+end
+
+-- Write saved VT scrollback directly to each pane's PTY output (display only,
+-- never shell stdin), followed by a dim divider and a clean prompt redraw.
+local function write_scrollback_to_tty(dev, vt, saved_at)
+  local f, err = io.open(dev, "wb")
+  if not f then return false, err end
+  local stamp_label = M.format_local_time(saved_at)
+  local payload = "\27[0m\27[2J\27[H" .. vt
+    .. "\r\n\27[0m\27[2m" .. RESTORE_BANNER .. stamp_label .. " ───\27[0m\r\n"
+  local ok, werr = f:write(payload)
+  f:flush()
+  f:close()
+  if not ok then return false, werr end
+  return true
+end
+
+local function perform_scrollback(items, saved_at)
+  local pids = {}
+  for _, item in ipairs(list(items)) do
+    if item.pid then pids[#pids + 1] = item.pid end
+  end
+  local ttys = tty_map(pids)
+  local done, replayed = 0, {}
+  for _, item in ipairs(list(items)) do
+    local vt = read_scrollback(item.hash)
+    local dev = item.pid and ttys[item.pid]
+    if vt and dev then
+      rex.session.attach{ session_id = item.session_id }
+      if is_fresh_pane(item.session_id, item.block_id) then
+        local ok, err = write_scrollback_to_tty(dev, vt, saved_at)
+        if ok then
+          -- Empty Enter redraws the live shell prompt cleanly below the divider
+          -- without executing anything or touching shell history.
+          rex.block.call(TERMINAL, "write",
+            { session_id = item.session_id, block_id = item.block_id, data = "\r" })
+          done = done + 1
+          replayed[item.block_id] = true
+        else
+          log(item.where .. ": couldn't replay scrollback to " .. dev .. ": " .. tostring(err))
+        end
+      end
+    end
+  end
+  return done, replayed
+end
+
+local function perform_relabels(relabels)
+  local done = 0
+  for _, r in ipairs(list(relabels)) do
+    rex.session.attach{ session_id = r.session_id }
+    local ok, err
+    if r.kind == "session" then
+      ok, err = rex.call("session.set_label", { session_id = r.session_id, label = r.label })
+    elseif r.kind == "window" then
+      ok, err = rex.call("session.set_window_label",
+        { session_id = r.session_id, window_id = r.window_id, label = r.label })
+    elseif r.kind == "block" then
+      ok, err = rex.call("session.set_block_label",
+        { session_id = r.session_id, block_id = r.block_id, label = r.label })
+    end
+    if ok then done = done + 1 else log("couldn't set " .. r.kind .. " label: " .. tostring(err)) end
+  end
+  return done
 end
 
 local function perform(writes)
@@ -1165,28 +1832,55 @@ end
 -- Tabs Rex has just restored are still starting their shells, and a shell's
 -- startup can run commands that make the tab look busy. Try again for a while;
 -- a tab is typed into at most once.
-local function reopen(saved, live, dry_run)
-  local written, typed = {}, {}
-  local chats, programs = 0, 0
+local function reopen(saved, live, dry_run, shared_open)
+  local written, typed, seen_scrollback = {}, {}, {}
+  local chats, programs, relabeled, replayed_count = 0, 0, 0, 0
+  local first_matched = {}
   local tries = dry_run and 1 or SETTLE_TRIES
   for try = 1, tries do
     if try > 1 then
       rex.sleep(SETTLE_WAIT)
-      live = collect()
+      live = collect({ keep_pid = true })
     end
-    local open = open_chats(saved, live)
+    local open = shared_open or open_chats(saved, live)
     for key in pairs(typed) do open[key] = true end
-    local writes, notes, busy = M.plan_reopen(saved, live, open,
-      { programs = args.programs, skip_blocks = written })
+    local writes, notes, busy, relabels, matched_windows, scrollbacks = M.plan_reopen(saved, live, open, {
+      programs = args.programs, scrollback = args.scrollback,
+      skip_blocks = written, skip_scrollback = seen_scrollback, restore_labels = try == 1,
+    })
+    if try == 1 then
+      first_matched = matched_windows
+      for _, r in ipairs(relabels) do
+        log(string.format("  %s %s %s", dry_run and "would label" or "label", r.kind, r.label))
+      end
+      if not dry_run then relabeled = perform_relabels(relabels) end
+    end
+    for _, sb in ipairs(scrollbacks) do
+      log(string.format("  %s %s", dry_run and "would replay screen" or "replay screen", sb.where))
+    end
+    local replayed_blocks = {}
+    if not dry_run and #scrollbacks > 0 then
+      local n
+      n, replayed_blocks = perform_scrollback(scrollbacks, saved.saved_at)
+      replayed_count = replayed_count + n
+      for _, sb in ipairs(scrollbacks) do seen_scrollback[sb.block_id] = true end
+      local wait_for_prompt = false
+      for _, w in ipairs(writes) do
+        if replayed_blocks[w.block_id] then wait_for_prompt = true break end
+      end
+      if wait_for_prompt then rex.sleep(0.2) end
+    end
     for _, w in ipairs(writes) do
-      log(string.format("  %s %s: %s", dry_run and "would type" or "type", w.where,
-                        (w.data:gsub("\n$", w.kind == "chat" and " (run)" or ""))))
+      log(string.format("  %s %s: %s", dry_run and "would type" or "type", w.where, w.data))
     end
     if not dry_run then
       perform(writes)
       for _, w in ipairs(writes) do
         written[w.block_id] = true
-        if w.key then typed[w.key] = true end
+        if w.key then
+          typed[w.key] = true
+          if shared_open then shared_open[w.key] = true end
+        end
       end
       chats = chats + count_kind(writes, "chat")
       programs = programs + count_kind(writes, "program")
@@ -1198,44 +1892,106 @@ local function reopen(saved, live, dry_run)
     log(string.format("  %d tabs are busy, maybe still starting; trying again in %d seconds",
                       busy, SETTLE_WAIT))
   end
-  return chats, programs
+  return chats, programs, relabeled, first_matched, replayed_count
 end
 
 ---------------------------------------------------------------------------
 -- Rebuilding sessions on a server that has none
 
-local function create_layout(node, open, leaves)
+local function create_layout(node, open, leaves, deferred)
   if node.split then
     return { split = { direction = node.split.direction, ratio = node.split.ratio,
-                       before = create_layout(node.split.before, open, leaves),
-                       after = create_layout(node.split.after, open, leaves) } }
+                       before = create_layout(node.split.before, open, leaves, deferred),
+                       after = create_layout(node.split.after, open, leaves, deferred) } }
   end
   local p = node.pane
   leaves[#leaves + 1] = p
+  local idx = #leaves
   local options = {}
   if args.shell then options.shell = args.shell end
   if p.cwd and dir_exists(p.cwd) then options.cwd = p.cwd end
+  local command
   local key = p.kind == "chat" and (p.app .. ":" .. p.id)
   if not (key and open[key]) then
-    local command = command_for(p)
-    if command and (p.kind == "chat" or args.programs ~= false) then options.initial_input = command end
+    local candidate = command_for(p)
+    if candidate and (p.kind == "chat" or args.programs ~= false) then command = candidate end
     if key then open[key] = true end
   end
+  local has_scrollback = args.scrollback ~= false and p.scrollback and read_scrollback(p.scrollback) ~= nil
+  if has_scrollback and deferred then
+    -- Replay scrollback before typing the command so the prompt-redraw Enter
+    -- never executes initial_input.
+    deferred[idx] = { hash = p.scrollback, command = command }
+  elseif command then
+    options.initial_input = command
+  end
   local block = { flavor = SHELL_FLAVOR }
+  if p.label then block.label = p.label end
   if next(options) then block.options = options end
   return { block = block }
 end
 
+-- Wait briefly for newly created shells to settle, replay their saved screens,
+-- and then type any deferred commands without pressing Enter.
+local function hydrate_created_panes(session_id, pending, saved_at)
+  if #pending == 0 then return 0 end
+  rex.session.attach{ session_id = session_id }
+  local ready_items, remaining = {}, {}
+  for i, item in ipairs(pending) do remaining[i] = item end
+  for attempt = 1, 12 do
+    local pids = {}
+    local proc_by_block = {}
+    for _, item in ipairs(remaining) do
+      local proc = rex.block.call(TERMINAL, "process", { session_id = session_id, block_id = item.block_id })
+      local fg = proc and proc.foreground
+      if fg and fg.pid and is_shell(fg) then
+        proc_by_block[item.block_id] = fg.pid
+        pids[#pids + 1] = fg.pid
+      end
+    end
+    local ttys = tty_map(pids)
+    local next_remaining = {}
+    for _, item in ipairs(remaining) do
+      local pid = proc_by_block[item.block_id]
+      if pid and ttys[pid] then
+        item.pid = pid
+        ready_items[#ready_items + 1] = item
+      else
+        next_remaining[#next_remaining + 1] = item
+      end
+    end
+    remaining = next_remaining
+    if #remaining == 0 or attempt == 12 then break end
+    rex.sleep(0.25)
+  end
+  local replayed = 0
+  if #ready_items > 0 then
+    replayed = (perform_scrollback(ready_items, saved_at))
+  end
+  local writes = {}
+  for _, item in ipairs(pending) do
+    if item.command then
+      writes[#writes + 1] = { session_id = session_id, block_id = item.block_id,
+                              data = item.command, where = item.where }
+    end
+  end
+  if #writes > 0 then
+    if replayed > 0 then rex.sleep(0.2) end
+    perform(writes)
+  end
+  return replayed
+end
+
 -- One saved session as a live one: its windows, labels, and focused panes.
 -- alongside names it "<label> (restored)" instead of taking the saved name.
-local function create_session(s, open, alongside)
+local function create_session(s, open, alongside, saved_at)
   if M.is_default_session(s) or #list(s.windows) == 0 then return nil end
-  local windows, leaves_by_window = {}, {}
+  local windows, leaves_by_window, deferred_by_window = {}, {}, {}
   for i, w in ipairs(s.windows) do
-    local leaves = {}
-    local window = { layout = create_layout(w.layout, open, leaves) }
+    local leaves, deferred = {}, {}
+    local window = { layout = create_layout(w.layout, open, leaves, deferred) }
     if w.label then window.window_label = w.label end
-    windows[i], leaves_by_window[i] = window, leaves
+    windows[i], leaves_by_window[i], deferred_by_window[i] = window, leaves, deferred
   end
   local request = { initial_windows = windows }
   if s.label then request.label = alongside and (s.label .. " (restored)") or s.label end
@@ -1249,10 +2005,22 @@ local function create_session(s, open, alongside)
   rex.session.attach{ session_id = result.session_id }
   -- Focus each window's focused pane, then the window that was active.
   local active_block
+  local pending_scrollback = {}
   for i, made_window in ipairs(list(result.initial_windows)) do
     local focused = 1
-    for j, p in ipairs(leaves_by_window[i] or {}) do if p.focused then focused = j end end
-    local block_id = list(made_window.block_ids)[focused]
+    local block_ids = list(made_window.block_ids)
+    for j, p in ipairs(leaves_by_window[i] or {}) do
+      if p.focused then focused = j end
+      local def = deferred_by_window[i] and deferred_by_window[i][j]
+      if def and block_ids[j] then
+        pending_scrollback[#pending_scrollback + 1] = {
+          session_id = result.session_id, block_id = block_ids[j],
+          hash = def.hash, command = def.command,
+          where = tostring(s.label or "session") .. " tab " .. i,
+        }
+      end
+    end
+    local block_id = block_ids[focused]
     if block_id then
       rex.session.focus_block{ session_id = result.session_id, block_id = block_id }
       if s.windows[i].active then active_block = block_id end
@@ -1262,14 +2030,15 @@ local function create_session(s, open, alongside)
     rex.session.focus_block{ session_id = result.session_id, block_id = active_block }
   end
   rex.sleep(TYPE_DELAY)
-  return result
+  local replayed = hydrate_created_panes(result.session_id, pending_scrollback, saved_at)
+  return result, nil, replayed
 end
 
 local function rebuild(saved, live)
   local open = open_chats(saved, live)
   local made = 0
   for _, s in ipairs(list(saved.sessions)) do
-    local result, err = create_session(s, open)
+    local result, err = create_session(s, open, false, saved.saved_at)
     if result then
       made = made + 1
       log("  rebuilt session " .. tostring(s.label))
@@ -1291,20 +2060,31 @@ local function window_present(saved_w, live_session)
 end
 
 -- Add the saved session's windows the live one lacks, as new tabs.
-local function merge_session(s, live_session, open)
-  local added = 0
-  for _, w in ipairs(list(s.windows)) do
-    if not window_present(w, live_session) then
-      local leaves = {}
+local function merge_session(s, live_session, open, skip_windows, saved_at)
+  local added, pending_scrollback = 0, {}
+  for wi, w in ipairs(list(s.windows)) do
+    if not ((skip_windows and skip_windows[w]) or window_present(w, live_session)) then
+      local leaves, deferred = {}, {}
       local request = { session_id = live_session.session_id,
-                        layout = create_layout(w.layout, open, leaves),
+                        layout = create_layout(w.layout, open, leaves, deferred),
                         window_label = w.label, focus = false }
       local result, err = rex.call("session.new_window", request)
-      if not result then return added, err end
+      if not result then return added, err, 0 end
       added = added + 1
+      local block_ids = list(result.block_ids)
+      for j, def in pairs(deferred) do
+        if block_ids[j] then
+          pending_scrollback[#pending_scrollback + 1] = {
+            session_id = live_session.session_id, block_id = block_ids[j],
+            hash = def.hash, command = def.command,
+            where = tostring(s.label or "session") .. " tab " .. wi,
+          }
+        end
+      end
     end
   end
-  return added
+  local replayed = hydrate_created_panes(live_session.session_id, pending_scrollback, saved_at)
+  return added, nil, replayed
 end
 
 -- The first tab in a live session that isn't an idle shell, as "tab N runs X".
@@ -1327,56 +2107,82 @@ local function count_text(n, noun)
   return n .. " " .. noun .. (n == 1 and "" or "s")
 end
 
--- Bring saved sessions back: create the ones with no live namesake, and apply
--- on_conflict where a live session has the saved label. Tells the outcome;
--- when part of it couldn't be done the run fails with the same message.
+-- Bring saved sessions back: create the ones with no live match (by session_id
+-- or label), and apply on_conflict where a live session matches.
 local function restore(saved, live, sessions, on_conflict)
-  local live_by_label = {}
+  local live_by_id, live_by_label = {}, {}
   for _, s in ipairs(list(live.sessions)) do
+    live_by_id[s.session_id] = s
     if s.label and not live_by_label[s.label] then live_by_label[s.label] = s end
+  end
+  local function match_live(s)
+    return live_by_id[s.session_id] or (s.label and live_by_label[s.label]) or nil
   end
   local conflicts = {}
   for _, s in ipairs(sessions) do
-    local lm = s.label and live_by_label[s.label]
+    local lm = match_live(s)
     if lm then conflicts[#conflicts + 1] = { saved = s, live = lm } end
   end
   if on_conflict ~= nil
-    and not ({ replace = true, alongside = true, merge = true })[on_conflict] then
-    error("on_conflict must be replace, alongside, or merge", 0)
+    and not ({ fill = true, replace = true, alongside = true, merge = true })[on_conflict] then
+    error("on_conflict must be fill, replace, alongside, or merge", 0)
   end
   if #conflicts > 0 then
     if on_conflict == nil then
       local names = {}
-      for _, c in ipairs(conflicts) do names[#names + 1] = '"' .. tostring(c.saved.label) .. '"' end
-      error("can't restore " .. table.concat(names, ", ") .. ": a live session has that label; " ..
-            "pass on_conflict=replace, on_conflict=alongside, or on_conflict=merge", 0)
+      for _, c in ipairs(conflicts) do
+        names[#names + 1] = '"' .. tostring(c.saved.label or c.live.label or c.saved.session_id) .. '"'
+      end
+      error("can't restore " .. table.concat(names, ", ") .. ": a live session already matches; " ..
+            "pass on_conflict=fill, on_conflict=replace, on_conflict=alongside, or on_conflict=merge", 0)
     end
     if on_conflict == "replace" then
       local busy = {}
       for _, c in ipairs(conflicts) do
         local tab = busy_tab(c.live)
-        if tab then busy[#busy + 1] = '"' .. tostring(c.saved.label) .. '" has ' .. tab end
+        if tab then
+          busy[#busy + 1] = '"' .. tostring(c.saved.label or c.live.label) .. '" has ' .. tab
+        end
       end
       if #busy > 0 then error("can't replace " .. table.concat(busy, "; "), 0) end
     end
   end
   local open = open_chats(saved, live)
-  local created, replaced, merged, tabs_added = 0, 0, 0, 0
+  local created, replaced, merged, filled, tabs_added, typed, relabeled, replayed = 0, 0, 0, 0, 0, 0, 0, 0
   local problems = {}
   for _, s in ipairs(sessions) do
-    local lm = s.label and live_by_label[s.label]
+    local lm = match_live(s)
     local label = tostring(s.label or s.session_id)
     if not lm or on_conflict == "alongside" then
-      local result, err = create_session(s, open, lm ~= nil)
-      if result then created = created + 1
-      else problems[#problems + 1] = label .. ": " .. tostring(err) end
+      local result, err, screens = create_session(s, open, lm ~= nil, saved.saved_at)
+      if result then
+        created = created + 1
+        replayed = replayed + (screens or 0)
+      else
+        problems[#problems + 1] = label .. ": " .. tostring(err)
+      end
+    elseif on_conflict == "fill" then
+      local chats, programs, labels, matched, screens = reopen(
+        { saved_at = saved.saved_at, sessions = { s } }, live, false, open)
+      rex.session.attach{ session_id = lm.session_id }
+      local n, merge_err, merge_screens = merge_session(s, lm, open, matched, saved.saved_at)
+      if merge_err then
+        problems[#problems + 1] = label .. ": " .. tostring(merge_err)
+      else
+        filled = filled + 1
+        typed = typed + chats + programs
+        relabeled = relabeled + labels
+        replayed = replayed + (screens or 0) + (merge_screens or 0)
+        tabs_added = tabs_added + n
+      end
     elseif on_conflict == "replace" then
       -- Build the saved session aside first, so a failure leaves the live one
       -- untouched; then close the live one and hand it the saved name.
-      local result, err = create_session(s, open, true)
+      local result, err, screens = create_session(s, open, true, saved.saved_at)
       if not result then
         problems[#problems + 1] = label .. ": " .. tostring(err)
       else
+        replayed = replayed + (screens or 0)
         rex.session.attach{ session_id = lm.session_id }
         local ok, destroy_err = rex.call("session.destroy", { session_id = lm.session_id })
         if not ok then
@@ -1398,21 +2204,26 @@ local function restore(saved, live, sessions, on_conflict)
       end
     else
       rex.session.attach{ session_id = lm.session_id }
-      local n, merge_err = merge_session(s, lm, open)
+      local n, merge_err, merge_screens = merge_session(s, lm, open, nil, saved.saved_at)
       if merge_err then
         problems[#problems + 1] = label .. ": " .. tostring(merge_err)
       else
         merged = merged + 1
         tabs_added = tabs_added + n
+        replayed = replayed + (merge_screens or 0)
       end
     end
   end
   local parts = {}
   if created > 0 then parts[#parts + 1] = count_text(created, "session") .. " created" end
   if replaced > 0 then parts[#parts + 1] = count_text(replaced, "session") .. " replaced" end
+  if filled > 0 then parts[#parts + 1] = count_text(filled, "session") .. " filled" end
   if merged > 0 then parts[#parts + 1] = count_text(merged, "session") .. " merged" end
+  if replayed > 0 then parts[#parts + 1] = count_text(replayed, "screen") .. " restored" end
+  if typed > 0 then parts[#parts + 1] = count_text(typed, "command") .. " typed" end
+  if relabeled > 0 then parts[#parts + 1] = count_text(relabeled, "label") .. " restored" end
   if tabs_added > 0 then parts[#parts + 1] = count_text(tabs_added, "tab") .. " added" end
-  local message = "Restore from " .. tostring(saved.saved_at)
+  local message = "Restore from " .. M.format_local_time(saved.saved_at)
   if #parts > 0 then message = message .. ": " .. table.concat(parts, ", ")
   else message = message .. ": nothing to do" end
   if #problems > 0 then
@@ -1426,42 +2237,6 @@ end
 ---------------------------------------------------------------------------
 -- Modes
 
-local function read_state() return read_json(STATE_FILE) or {} end
-
-local function startup()
-  ensure_dirs()
-  local status = assert(rex.call("server.status"))
-  local state = read_state()
-  if state.instance == status.instance_id then return save() end
-  -- A server rex-durable hasn't seen: record it first, so it is handled once.
-  state.instance = status.instance_id
-  write_json(STATE_FILE, state)
-  local saved = previous_snapshot(status.instance_id)
-  local cutoff = os.date("!%Y-%m-%dT%H:%M:%SZ", os.time() - MAX_AGE_DAYS * 86400)
-  if not saved or M.is_blank(saved) or saved.saved_at < cutoff then
-    log("new Rex server; nothing to bring back")
-    return save()
-  end
-  log("new Rex server; bringing back the save from " .. saved.saved_at)
-  local live = collect()
-  if M.is_blank(live) then
-    local made = rebuild(saved, live)
-    log(string.format("rebuilt %d sessions", made))
-    if made > 0 then notify(string.format("Brought back %d sessions.", made)) end
-  else
-    local chats, programs = reopen(saved, live, false)
-    log(string.format("reopened %d chats; typed %d other programs", chats, programs))
-    if chats + programs > 0 then
-      local text = string.format("Reopened %d chats", chats)
-      if programs > 0 then text = text .. string.format(" and typed %d other programs", programs) end
-      notify(text .. ".")
-    end
-  end
-  state.last_restore = { at = now_iso(), from = saved.saved_at, instance = status.instance_id }
-  write_json(STATE_FILE, state)
-  return save()
-end
-
 local function status_mode()
   local status = rex.call("server.status") or {}
   print("rex-durable " .. M.VERSION .. " (" .. STATE_DIR .. ")")
@@ -1469,7 +2244,7 @@ local function status_mode()
   local snaps = load_snapshots()
   if #snaps == 0 then print("No saves yet.") end
   for i, snap in ipairs(snaps) do
-    if i > 3 then break end
+    if i > 5 then break end
     local which = snap.server.instance_id == status.instance_id and "this server" or "an earlier server"
     print(string.format("Save from %s (%s): %s", snap.saved_at, which, (M.summary(snap))))
   end
@@ -1477,11 +2252,6 @@ local function status_mode()
     local snap = read_json(path) or {}
     print(string.format("Checkpoint %s, from %s: %s", basename(path):gsub("%.json$", ""),
                         tostring(snap.saved_at), (M.summary(snap))))
-  end
-  local state = read_state()
-  if state.last_restore then
-    print(string.format("Last brought back at %s, from the save of %s", state.last_restore.at,
-                        state.last_restore.from))
   end
 end
 
@@ -1493,8 +2263,9 @@ local function script_path()
   error("can't tell where durable.lua is; pass script=/path/to/durable.lua", 0)
 end
 
--- The watcher only schedules. Each save or restore runs as its own short
--- `rex do`, so reading every session never touches the watcher's own events.
+-- The watcher only saves in the background; restoring always happens manually.
+-- Each save runs as its own short `rex do`, so reading every session never
+-- touches the watcher's own event subscription.
 local function watch()
   local rex_bin = args.rex or "rex"
   local script = script_path()
@@ -1502,7 +2273,7 @@ local function watch()
     local argv = { rex_bin, "--autostart=false" }
     if args.server then argv[#argv + 1] = "--server"; argv[#argv + 1] = args.server end
     for _, word in ipairs({ "do", script, "mode=" .. mode }) do argv[#argv + 1] = word end
-    for _, key in ipairs({ "state_dir", "programs", "notify" }) do
+    for _, key in ipairs({ "state_dir", "programs", "notify", "scrollback" }) do
       if args[key] ~= nil then argv[#argv + 1] = key .. "=" .. tostring(args[key]) end
     end
     local r, err = rex.exec(argv, { timeout = 300 })
@@ -1512,29 +2283,21 @@ local function watch()
     io.flush()
   end
 
-  local instance
   local function tick()
-    local status = rex.call("server.status")
-    if not status then return end
-    if status.instance_id ~= instance then
-      instance = status.instance_id
-      child("startup")
-    else
-      child("save")
-    end
+    if rex.call("server.status") then child("save") end
   end
 
   local pending
   local function soon()
     if pending then return end
-    pending = rex.after(SAVE_AFTER_CHANGE, function() pending = nil; child("save") end)
+    pending = rex.after(SAVE_AFTER_CHANGE, function() pending = nil; tick() end)
   end
   for _, event in ipairs({ "session_created", "session_destroyed", "session_view_changed",
                            "block_created", "block_closed", "terminal.child_exited",
-                           "terminal.pwd_changed", "terminal.program_status_changed" }) do
+                           "terminal.pwd_changed" }) do
     rex.on(event, soon)
   end
-  log("rex-durable " .. M.VERSION .. " watching; saves in " .. STATE_DIR)
+  log("rex-durable " .. M.VERSION .. " watching (save-only); saves in " .. STATE_DIR)
   tick()
   rex.every(SAVE_EVERY, tick)
 end
@@ -1544,7 +2307,6 @@ local function main()
   if mode == "watch" then return watch() end
   if mode == "version" then print("rex-durable " .. M.VERSION) return end
   if mode == "status" then return status_mode() end
-  if mode == "startup" then startup() return end
   if mode == "save" then
     local snap = save()
     if args.verbose == true or args.palette == true then tell("Saved " .. (M.summary(snap)) .. ".") end
@@ -1565,7 +2327,8 @@ local function main()
     return
   end
   if mode == "checkpoints" then
-    local all = list_checkpoints()
+    local current = args.snapshots == true and (rex.call("server.status") or {}).instance_id or nil
+    local all = list_checkpoints(args.snapshots == true, current)
     if args.json == true then
       print(rex.json.encode(all))
     else
@@ -1580,23 +2343,28 @@ local function main()
   if mode == "restore" then
     local saved = args.from and load_source(args.from) or load_snapshots()[1]
     if not saved then print("No save to restore from.") return end
-    local live = collect()
+    local live = collect({ keep_pid = true })
     local chosen = args.session and select_sessions(saved, args.session) or list(saved.sessions)
     restore(saved, live, chosen, args.on_conflict)
     return
   end
   if mode == "reopen" then
     local saved = load_source(args.from)
-    local live = collect()
+    local live = collect({ keep_pid = true })
     if not args.from then
       -- The latest save of an earlier server, else the latest save at all.
       saved = previous_snapshot(live.server.instance_id) or saved
     end
     if not saved then print("No save to reopen from.") return end
-    print("Reopening programs from the save of " .. saved.saved_at)
-    local chats, programs = reopen(saved, live, args.dry_run == true)
+    print("Typing saved commands from " .. saved.saved_at)
+    local chats, programs, relabeled, _, replayed = reopen(saved, live, args.dry_run == true)
     if args.dry_run ~= true then
-      tell(string.format("Reopened %d chats; typed %d other programs.", chats, programs))
+      local text = string.format("Typed %d chats and %d other programs", chats, programs)
+      local extras = {}
+      if replayed > 0 then extras[#extras + 1] = count_text(replayed, "screen") .. " restored" end
+      if relabeled > 0 then extras[#extras + 1] = count_text(relabeled, "label") .. " restored" end
+      if #extras > 0 then text = text .. " (" .. table.concat(extras, ", ") .. ")" end
+      tell(text .. ".")
     end
     return
   end
@@ -1605,7 +2373,7 @@ local function main()
     local saved = args.from and load_source(args.from) or previous_snapshot(live.server.instance_id)
     if not saved then print("No save to rebuild from.") return end
     if not M.is_blank(live) and args.yes ~= true then
-      print("This Rex server already has sessions. Use mode=reopen to put programs back in " ..
+      print("This Rex server already has sessions. Use mode=reopen to type commands back into " ..
             "them, or add yes=true to add the saved sessions next to them.")
       return
     end

@@ -3,6 +3,7 @@
  * test. It keeps its conversation's file the way the real program does, then
  * waits:
  *
+ *   agy     holds FAKE_HOME/.gemini/antigravity-cli/log/cli-<pid>.log open
  *   fx      holds FAKE_HOME/.fx/sessions/v2/<id>/lock open
  *   codex   holds FAKE_HOME/.codex/sessions/.../rollout-<time>-<id>.jsonl open
  *   claude  writes FAKE_HOME/.claude/projects/<folder>/<id>.jsonl and closes it
@@ -46,9 +47,14 @@ int main(int argc, char **argv) {
       printf("usage: %s [-r, --resume [last|<id>]]\n", app);
       return 0;
     }
-    if ((!strcmp(argv[i], "--resume") || !strcmp(argv[i], "-r") || !strcmp(argv[i], "resume")) &&
+    if ((!strcmp(argv[i], "--resume") || !strcmp(argv[i], "-r") ||
+         !strcmp(argv[i], "--conversation") || !strcmp(argv[i], "resume")) &&
         i + 1 < argc)
       snprintf(id, sizeof id, "%s", argv[++i]);
+    else if (!strncmp(argv[i], "--conversation=", 15))
+      snprintf(id, sizeof id, "%s", argv[i] + 15);
+    else if (!strncmp(argv[i], "--resume=", 9))
+      snprintf(id, sizeof id, "%s", argv[i] + 9);
   }
   if (!id[0]) {
     if (!strcmp(app, "fx"))
@@ -87,7 +93,19 @@ int main(int argc, char **argv) {
   }
 
   int keep_open = 1;
-  if (!strcmp(app, "fx")) {
+  if (!strcmp(app, "agy")) {
+    snprintf(dir, sizeof dir, "%s/.gemini/antigravity-cli/log", FAKE_HOME);
+    snprintf(file, sizeof file, "%s/cli-%d.log", dir, (int)getpid());
+    make_dirs(dir);
+    int fd = open(file, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return 1;
+    char line[512];
+    int n = snprintf(line, sizeof line, "I1215 08:00:00.000000 1 conversation_manager.go:1811] Streaming conversation %s\n", id);
+    if (write(fd, line, (size_t)n) != n) return 1;
+    printf("fake agy on %s\n", id);
+    fflush(stdout);
+    for (;;) pause();
+  } else if (!strcmp(app, "fx")) {
     snprintf(dir, sizeof dir, "%s/.fx/sessions/v2/%s", FAKE_HOME, id);
     snprintf(file, sizeof file, "%s/lock", dir);
   } else if (!strcmp(app, "codex")) {
