@@ -1,120 +1,132 @@
 # rex-durable
 
-Keep the programs in your [Rex](https://www.superlogical.com/rex) tabs across server restarts and reboots.
+Save and restore [Rex](https://www.superlogical.com/rex) pane screens, tab names, and running commands across restarts and reboots.
 
-Rex saves your sessions, tabs, and splits when its server stops, and restores them when it starts again. The programs that were running in them don't come back: every tab returns as an empty shell. rex-durable remembers what was running in each tab and puts it back.
+![Rex command palette showing rex-durable Save Arrangement and Restore Arrangement actions](assets/command-palette.jpg)
 
-| Running in the tab | After a restart |
+When Rex restarts, it reopens your sessions, tabs, splits, and working directories as blank idle shells. rex-durable saves your running layout in the background and restores it on demand. It replays each pane's recent screen text above a dim divider, restores custom tab and pane names, and types each command back at the prompt without pressing Enter.
+
+```text
+Resume with -c (or command below):
+agy --conversation=01234567-89ab-4cde-8f01-23456789abcd
+
+my-app | main | v1.0.0 took 1m4s
+ *
+─── restored from 2026-12-16 03:50 ───
+my-app | main | v1.0.0
+ * just develop
+```
+
+Nothing starts automatically after a reboot. You check each tab and press Enter only in the panes you want to run.
+
+## What gets restored
+
+| Running in the pane | When you restore |
 | --- | --- |
-| [fx](https://fx.sh) chat | Reopens on its conversation: `fx --resume <id>` |
-| Claude Code chat | Reopens on its conversation: `claude --resume <id>` |
-| Codex chat | Reopens on its conversation: `codex resume <id>` |
-| Devin chat | Reopens on its session: `devin -r <name>` |
-| Droid chat | Reopens on its conversation: `droid --resume <id>` |
-| Any other program | Typed at the prompt, not run. Press Enter if you want it. |
-| Plain shell | Left alone |
+| Antigravity CLI (`agy`) chat | Replays screen, then types `agy <flags> --resume <id>` |
+| [fx](https://fx.sh) chat | Replays screen, then types `fx <flags> --resume <id>` |
+| Claude Code chat | Replays screen, then types `claude <flags> --resume <id>` |
+| Codex chat | Replays screen, then types `codex resume <flags> <id>` |
+| Devin chat | Replays screen, then types `devin -r <name> <flags>` |
+| Droid chat | Replays screen, then types `droid <flags> --resume <id>` |
+| Any other program | Replays screen, then types the command without running it |
+| Plain shell | Replays screen and restores custom tab and pane names |
 
-Chats keep their options, such as `--model`, and come back in the same tab, split, and folder. A chat launched through a wrapper — `with-op command claude …`, where the tab's shell only runs `command claude` and the chat is its child — is found the same way.
+Chats started through wrappers such as `/usr/bin/command claude` or `agent-switch` still match. Commands use the bare program name so your shell functions and secret wrappers still run when you press Enter.
 
 ## Install
 
+1. Clone the repository and run the installer:
+
 ```sh
-git clone https://github.com/fazxes/rex-durable
+git clone https://github.com/kumamaki/rex-durable.git
 cd rex-durable
 ./install.sh --add-to-config
 ```
 
-The installer:
+2. Disable Rex's automatic program resume in `~/.config/rex/init.lua` so rebooted panes stay at idle shells until you restore:
 
-1. Finds Rex's `rex` command. On macOS it uses the copy Rex keeps up to date in `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/`, so Rex updates don't break it.
-2. Copies `durable.lua` to `~/Library/Application Support/rex-durable/` on macOS, or `~/.local/share/rex-durable/` on Linux.
-3. Starts it as a login service: a launchd agent on macOS, a systemd user service on Linux.
-4. Adds command palette actions (`rex_durable.lua` in your Rex config folder). `--add-to-config` also loads them from `init.lua` for you. Without it, the installer prints the one line to add.
-
-Run `./install.sh` again to update. Use `--no-service` to install the files without the service, or `REX=/path/to/rex ./install.sh` to choose the `rex` command.
-
-Requirements: Rex for Mac, or the Rex server on Linux, recent enough to have the Lua API's `rex.exec`, `rex.json`, `rex.every`, and `rex.on`. The installer checks this. You also need `lsof`, or `/proc` on Linux.
-
-## Using it
-
-There's nothing to do day to day. Every 30 seconds, and a few seconds after any change, rex-durable saves what runs in each tab. After a restart, it brings everything back within seconds and shows a notification such as "Reopened 12 chats."
-
-To check on it, or to do something by hand:
-
-```sh
-S="$HOME/Library/Application Support/rex-durable/durable.lua"   # Linux: ~/.local/share/rex-durable/durable.lua
-
-rex do "$S" mode=status                    # what is saved, and the last restore
-rex do "$S" mode=save                      # save now
-rex do "$S" mode=reopen dry_run=true       # show what a reopen would type
-rex do "$S" mode=reopen                    # reopen programs in their tabs
-rex do "$S" mode=checkpoint name=before-update
-rex do "$S" mode=checkpoint name=work session=work   # one session only
-rex do "$S" mode=checkpoints               # the pinned checkpoints
-rex do "$S" mode=reopen from=before-update # reopen from a pinned checkpoint
-rex do "$S" mode=restore from=before-update             # bring the saved sessions back
-rex do "$S" mode=restore from=before-update session=work on_conflict=merge
-rex do "$S" mode=rebuild from=before-update yes=true  # recreate saved sessions
+```lua
+rex.set("resume.defaults", false)
+require("rex_durable")
 ```
 
-`session=` works on checkpoint and restore, and takes a session's label or ID. `mode=restore` brings back the sessions a checkpoint saved. When a saved session's name is already in use it stops and asks for `on_conflict`: `replace` closes the live session — only when every tab in it is an idle shell — and restores the saved one, `alongside` restores it under a new name, and `merge` adds the saved tabs the live session doesn't have.
+3. Reload your Rex config:
 
-The command palette has the same actions: search for "durable". Alongside "Reopen Programs in Their Tabs" and "Save Open Programs Now" there are "Save Arrangement…" and "Restore Arrangement…", which ask which sessions to pin and what to call them.
+```sh
+rex config reload
+```
 
-Add `programs=false` to any mode to reopen chats only, and never type other programs' commands.
+The installer copies `durable.lua` to `~/Library/Application Support/rex-durable/` on macOS (or `~/.local/share/rex-durable/` on Linux), starts the background saver service, and installs `rex_durable.lua` in your Rex config directory. Run `./install.sh` again after editing the repo to update the installed files. Pass `--no-service` to skip the background saver and use manual checkpoints only.
 
-## How it works
+## Command palette
 
-`durable.lua` is a [Rex Lua script](https://www.superlogical.com/rex/docs/automate/lua-scripts). The service runs it with `rex do durable.lua --all`, which hears events from every session. It uses only Rex's public API:
+Open the Rex command palette and search for `arrangement` or `durable`.
 
-- **Watching.** On a timer (`rex.every`) and after layout and terminal events (`rex.on`), it starts a short `rex do durable.lua mode=save`. Each save runs on its own connection, so reading every session never affects the watcher.
-- **Saving.** For each tab, it records the block ID, the folder, and the program from the terminal's `process` method. It then works out which conversation each chat is on:
-  - **fx** holds a lock file for its session (`~/.fx/sessions/v2/<id>/lock`).
-  - **Codex** keeps its rollout file open (`~/.codex/sessions/…/rollout-…-<id>.jsonl`), or the ID is on its command line (`codex resume <id>`).
-  - **Claude Code** names the session on its command line (`--resume <id>`). Otherwise rex-durable uses the newest session file for that folder written since the chat started. If two such chats share a folder, it can't tell them apart, so they come back typed, not run.
-  - **Devin** keeps a lock for its session (`~/.local/share/devin/cli/session_locks/<name>.lock`), held by the chat's `devin acp` child rather than the process in front.
-  - **Droid** writes a session file for each chat (`~/.factory/sessions/<folder>/<id>.jsonl`) and keeps nothing open, so rex-durable matches it to the tab's folder. `droid daemon` and `droid exec` are not chats.
+To recover after a reboot:
 
-  Saves go to `~/Library/Application Support/rex-durable/` on macOS, or `~/.local/state/rex-durable/` on Linux. It keeps the last save of each of the latest 10 servers.
-- **Restoring.** When the watcher connects to a server instance it hasn't seen, it takes the last save from the previous server. Rex restores its own sessions with the same block IDs, so each program goes back into exactly the tab it came from, by block ID first and then by session name and position. If the server starts empty, for example after `rex server stop --discard`, rex-durable creates the saved sessions itself.
+1. Run `Restore Arrangement...`.
+2. Pick a snapshot or named checkpoint. Each item shows its local timestamp and a summary of sessions, tabs, chats, and programs.
+3. Choose how to handle sessions that Rex already reopened. `Fill idle tabs` is the usual choice right after a reboot.
 
-## Safety
+Conflict modes:
 
-- It only types into a tab that is sitting at an idle shell. A tab where something is running is left alone.
-- It never opens a chat twice: not if the chat is already running in a Rex tab, and not if another process holds its session file, such as the same chat open in another terminal.
-- It acts once per server start. Running it again on the same server only saves.
-- Programs other than chats are typed, never run.
-- Saves older than 30 days are never restored on their own.
-- `dry_run=true` shows what a reopen would type, without typing it.
+- `Fill idle tabs`: replays saved screens into fresh idle panes, restores session/tab/pane names, types saved commands, and opens missing tabs. Busy panes and panes you already used stay untouched.
+- `Merge missing tabs`: opens only the tabs missing from the live session.
+- `Open alongside`: creates a separate `<name> (restored)` session.
+- `Replace`: closes the live session (only if every pane is an idle shell) and recreates it.
 
-## Limits
+Use `Save Arrangement...` to pin all sessions or one session under a custom name before making big changes.
 
-- A chat that was in the middle of a reply reopens, but the reply in progress is gone, so re-ask its last step. Commands a chat had running in the background don't come back.
-- Only chats in your own home folder's profile are reopened. An fx chat run with a different `HOME`, such as a test profile, comes back typed, not run.
-- It works with the server it runs next to. For a remote Rex server, install rex-durable on that machine.
-- A sudden power cut loses at most about the last 30 seconds of changes.
+## CLI
+
+Run `durable.lua` directly from a shell or script:
+
+```sh
+S="$HOME/Library/Application Support/rex-durable/durable.lua"
+
+rex do "$S" mode=status                                      # show recent saves and checkpoints
+rex do "$S" mode=save                                        # save a snapshot now
+rex do "$S" mode=checkpoint name=work session=Work           # pin one session
+rex do "$S" mode=checkpoints snapshots=true                  # list checkpoints and auto-saves
+rex do "$S" mode=restore from=work on_conflict=fill          # restore screens, names, and commands
+rex do "$S" mode=reopen dry_run=true                         # preview what reopen would restore
+rex do "$S" mode=reopen                                      # restore from the previous server save
+```
+
+Optional flags for `save`, `watch`, `restore`, and `reopen`:
+
+- `programs=false`: restore chat resume commands only and skip other programs.
+- `scrollback=false`: skip saving and replaying pane screen text.
+
+## How it works and privacy
+
+The background service runs `rex do durable.lua --all mode=watch`. It saves every 5 minutes and 30 seconds after layout, directory, or process-exit events. It never types into panes on its own.
+
+- **Rolling history**: unchanged saves update the current snapshot in place. When you open or close a chat, program, or tab, rex-durable writes a new snapshot and keeps up to 10 distinct saves per server across the last 5 servers. Closing chats cleanly before a reboot leaves the earlier snapshot intact in the picker.
+- **Display-only screen replay**: on save, rex-durable captures up to 150 lines (capped at 32 KiB) of styled VT text from each primary-screen pane and strips non-SGR escape sequences. On restore, it writes that text directly to the pane's PTY output device (`/dev/ttys*` on macOS, `/dev/pts/*` on Linux), not to shell stdin, so nothing executes and shell history stays clean.
+- **Storage and boundaries**: snapshots, checkpoints, and `scrollback/` live under `~/Library/Application Support/rex-durable/` on macOS or `$XDG_STATE_HOME/rex-durable/` (`~/.local/state/rex-durable/`) on Linux. rex-durable sets `0700` permissions on `scrollback/` and deletes unreferenced files after pruning. It skips full-screen alternate-screen apps (such as `vim` or `htop`) and one-shot agent runs (`-p` / `--print`). Screen text can still hold whatever your terminal printed, so pass `scrollback=false` if you do not want scrollback saved on disk.
+
+See `M.AGENTS` in [durable.lua](durable.lua) for how each coding agent's conversation ID and flags are detected from open files, command lines, and Rex OSC 7577 resume records.
 
 ## Uninstall
 
 ```sh
-./uninstall.sh          # stop the service and remove the files, keep your saves
-./uninstall.sh --purge  # remove the saves too
+./uninstall.sh          # stop the service and remove installed scripts, keeping saves
+./uninstall.sh --purge  # delete saved snapshots, checkpoints, and scrollback too
 ```
 
-Your Rex sessions and the programs in them are not touched. If you added `require("rex_durable")` to `init.lua`, remove that line too.
+Remove `require("rex_durable")` from `~/.config/rex/init.lua` and run `rex config reload`.
 
 ## Development
 
 ```sh
-test/e2e.sh            # unit tests, then end-to-end tests on a throwaway Rex server
-test/e2e.sh --unit     # unit tests only
-lua5.1 test/platform.lua   # process and file helpers on Linux, without Rex
+test/e2e.sh         # unit tests and end-to-end tests on an isolated Rex server
+test/e2e.sh --unit  # unit tests only
 ```
 
-The end-to-end test needs Rex and a C compiler. It runs its own Rex server on its own socket, with fake fx, Claude Code, Codex, Devin, and Droid chats in a throwaway home folder. It never connects to your Rex server and never touches your real chats.
+The test suite starts its own Rex server on a temporary socket with fake agent binaries in a temporary `HOME`. It never touches your running Rex server or real chats.
 
-rex-durable is not made by or affiliated with Superlogical.
+## License and credits
 
-## License
-
-[MIT](LICENSE)
+[MIT](LICENSE). Originally created by Pranit in [fazxes/rex-durable](https://github.com/fazxes/rex-durable).
